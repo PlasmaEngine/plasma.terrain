@@ -30,7 +30,7 @@ namespace
     return stamp;
   }
 
-  plUInt32 LayerWeight(plUInt64 uiPacked, plUInt8 uiLayer)
+  plUInt32 PatternLayerWeight(plUInt64 uiPacked, plUInt8 uiLayer)
   {
     plUInt8 indices[3], weights[3];
     plTerrainTileData::UnpackLayers(uiPacked, indices, weights);
@@ -237,7 +237,7 @@ PL_CREATE_SIMPLE_TEST(TerrainPatternErosion, PatternMasksPaint)
     {
       const plVec2 vWorld(static_cast<float>(x), static_cast<float>(y));
       const float fMask = stamp.m_PatternMapping.Evaluate(pattern, vWorld, stamp.m_vCenter, stamp.m_fRadius);
-      const plUInt32 uiWeight = LayerWeight(tile.GetLayers(x, y), 2);
+      const plUInt32 uiWeight = PatternLayerWeight(tile.GetLayers(x, y), 2);
 
       // inside the brush's hard core (Paint keeps two vertices of falloff at its edge) the layer gets the mask's weight
       if ((vWorld - stamp.m_vCenter).GetLength() < stamp.m_fRadius - 2.5f)
@@ -275,7 +275,7 @@ namespace
     return region;
   }
 
-  float MaxSlope(const plTerrainHeightRegion& region)
+  float RegionMaxSlope(const plTerrainHeightRegion& region)
   {
     float fMax = 0.0f;
     for (plUInt32 y = 0; y < region.m_uiHeight; ++y)
@@ -322,14 +322,14 @@ PL_CREATE_SIMPLE_TEST(TerrainPatternErosion, ThermalErosion)
   {
     plTerrainHeightRegion region = MakeCone(33, false);
     const double fMass = region.ComputeMass();
-    PL_TEST_BOOL(MaxSlope(region) > 0.85f);
+    PL_TEST_BOOL(RegionMaxSlope(region) > 0.85f);
 
     settings.m_uiIterations = 600;
     plTerrainErodeThermal(region, settings);
 
     PL_TEST_DOUBLE(region.ComputeMass(), fMass, fMass * 1e-5);
     const float fTalus = plMath::Tan(settings.m_Talus);
-    PL_TEST_BOOL_MSG(MaxSlope(region) <= fTalus * 1.05f, "steepest slope %.3f, talus %.3f", MaxSlope(region), fTalus);
+    PL_TEST_BOOL_MSG(RegionMaxSlope(region) <= fTalus * 1.05f, "steepest slope %.3f, talus %.3f", RegionMaxSlope(region), fTalus);
   }
 
   PL_TEST_BLOCK(plTestBlock::Enabled, "Nothing changes outside the brush")
@@ -453,7 +453,7 @@ PL_CREATE_SIMPLE_TEST(TerrainPatternErosion, ErodeAcrossTiles)
     {
       for (plUInt32 x = 0; x <= 16; ++x)
       {
-        const plUInt32 uiWeight = tiles[t].HasLayers() ? LayerWeight(tiles[t].GetLayers(x, y), 4) : 0;
+        const plUInt32 uiWeight = tiles[t].HasLayers() ? PatternLayerWeight(tiles[t].GetLayers(x, y), 4) : 0;
         if (uiWeight > 0)
         {
           PL_TEST_BOOL(tiles[t].GetHeight(x, y) > before[t].GetHeight(x, y));
