@@ -258,7 +258,20 @@ public:
 
   /// Binds the published terrain data of the rendered world for a view, or an empty table when the world has no
   /// terrain, so TerrainSample.h never reads a stale or uninitialised table. Registered for the plugin's lifetime.
+  ///
+  /// Runs on render-graph recording threads, while the world update (which creates and destroys terrain systems) may
+  /// run on another thread. It therefore never touches a plTerrainSystem: it reads the handles that OnRenderEvent
+  /// copied at BeginRender.
   static void OnFrameBindingEvent(const plRenderWorldFrameBindingEvent& e);
+
+  /// At BeginRender (main thread): updates and publishes every world's terrain, then records the handles that
+  /// OnFrameBindingEvent binds. Registered for the plugin's lifetime.
+  static void OnRenderEvent(const plRenderWorldRenderEvent& e);
+
+  /// Calls \a func for every world's terrain system, holding the lock under which worlds add and remove theirs, so no
+  /// system is created into or destroyed out of the walk.
+  static void ForEachTerrainSystem(const plDelegate<void(plTerrainSystem&)>& func);
+
   static void OnPluginShutdown();
 
 protected:
@@ -266,7 +279,6 @@ protected:
   virtual void Deinitialize() override;
 
 private:
-  static void OnRenderEvent(const plRenderWorldRenderEvent& e);
 
   /// Copies freshly baked heightfields into the terrain atlas and refreshes the tables that TerrainSample.h reads.
   void PublishTerrain();
