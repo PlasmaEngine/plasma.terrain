@@ -224,6 +224,9 @@ void plTerrainEditContext::End()
   m_TileSet.Clear();
   m_pDocument = nullptr;
   m_Hover = Hit();
+  m_bRingOpen = false;
+  m_pRingView = nullptr;
+  m_pHoverView = nullptr;
 
   SetVisible(false);
   UpdateBrushVisuals();
@@ -267,6 +270,8 @@ void plTerrainEditContext::Notify()
 void plTerrainEditContext::SetTab(plTerrainEditTab::Enum tab)
 {
   m_Settings.m_Tab = tab;
+  if (tab != plTerrainEditTab::Paint)
+    m_bRingOpen = false;
   Notify();
 }
 
@@ -605,6 +610,112 @@ void plTerrainEditContext::SetLayerLocked(plUInt8 uiLayer, bool bLocked)
 void plTerrainEditContext::SetLayerPanelCollapsed(bool bCollapsed)
 {
   m_Settings.m_bLayerPanelCollapsed = bCollapsed;
+  Notify();
+}
+
+//////////////////////////////////////////////////////////////////////////
+// ring
+
+void plTerrainEditContext::GetRingLayers(plDynamicArray<plUInt8>& out_layers) const
+{
+  plHybridArray<plUInt8, 32> rows;
+  GetPanelLayers(rows);
+
+  out_layers.Clear();
+  out_layers.PushBack(GetBaseLayer());
+  for (plUInt32 i = 0; i < plMath::Min(rows.GetCount(), 11u); ++i)
+    out_layers.PushBack(rows[i]);
+}
+
+plVec2 plTerrainEditContext::GetRingEntryOffset(plUInt32 uiEntry, plUInt32 uiCount)
+{
+  // clockwise from the top
+  const plAngle a = plAngle::MakeFromRadian(plMath::Pi<float>() * 2.0f * uiEntry / plMath::Max(uiCount, 1u) - plMath::Pi<float>() * 0.5f);
+  return plVec2(plMath::Cos(a), plMath::Sin(a)) * s_fRingRadius;
+}
+
+plInt32 plTerrainEditContext::FindRingEntry(const plVec2& vViewPosition) const
+{
+  if (!m_bRingOpen)
+    return -1;
+
+  plHybridArray<plUInt8, 12> layers;
+  GetRingLayers(layers);
+
+  for (plUInt32 i = 0; i < layers.GetCount(); ++i)
+  {
+    const plVec2 vEntry = m_vRingCenter + GetRingEntryOffset(i, layers.GetCount());
+    if ((vViewPosition - vEntry).GetLength() <= s_fRingEntrySize * 0.5f + 2.0f)
+      return static_cast<plInt32>(i);
+  }
+  return -1;
+}
+
+bool plTerrainEditContext::OpenRing()
+{
+  // the view the brush was last drawn in, while the cursor is still over it
+  if (!IsEditing() || m_bStroke || m_Settings.m_Tab != plTerrainEditTab::Paint || m_pHoverView == nullptr || GetOwnerView() != m_pHoverView)
+    return false;
+
+  // centred on the brush, moved in so the whole ring is inside the view
+  const plVec2 vView = m_pHoverView->GetViewportSize();
+  const float fReach = s_fRingRadius + s_fRingEntrySize * 0.5f + 4.0f;
+  const float fRight = plMath::Max(fReach, vView.x - fReach);
+  const float fBottom = plMath::Max(fReach, vView.y - fReach);
+
+  m_bRingOpen = true;
+  m_pRingView = m_pHoverView;
+  m_vRingCenter = plVec2(plMath::Clamp(m_vMouse.x, fReach, fRight), plMath::Clamp(m_vMouse.y, fReach, fBottom));
+  m_fRingRadius = m_Settings.m_fRadius;
+  m_fRingStrength = m_Settings.m_fStrength;
+  m_fRingFalloff = m_Settings.m_fFalloff;
+  Broadcast();
+  return true;
+}
+
+void plTerrainEditContext::PickRingLayer(plUInt8 uiLayer)
+{
+  if (uiLayer == GetBaseLayer())
+  {
+    SetOp(plTerrainBrushOp::Erase);
+    return;
+  }
+
+  m_Settings.m_uiLayer = uiLayer;
+  SetOp(plTerrainBrushOp::Paint);
+}
+
+void plTerrainEditContext::CloseRing(bool bPickUnderCursor, bool bRevert)
+{
+  if (!m_bRingOpen)
+    return;
+
+  if (bPickUnderCursor)
+  {
+    // the cursor may be over the ring's own picture, which has the mouse there: ask the screen
+    plVec2 vPosition;
+    if (plEngineViewWidget::FindEngineShellViewAt(plEngineViewWidget::GetCursorScreenPosition(), vPosition) == m_pRingView)
+    {
+      const plInt32 iEntry = FindRingEntry(vPosition);
+      if (iEntry >= 0)
+      {
+        plHybridArray<plUInt8, 12> layers;
+        GetRingLayers(layers);
+        PickRingLayer(layers[iEntry]);
+      }
+    }
+  }
+
+  m_bRingOpen = false;
+  m_pRingView = nullptr;
+
+  if (bRevert)
+  {
+    m_Settings.m_fRadius = m_fRingRadius;
+    m_Settings.m_fStrength = m_fRingStrength;
+    m_Settings.m_fFalloff = m_fRingFalloff;
+  }
+
   Notify();
 }
 
@@ -1259,6 +1370,13 @@ plEditorInput plTerrainEditContext::DoMousePressEvent(const plEditorInputEvent& 
   if (!IsEditing() || e.m_uiButton != plEditorInputEvent::LeftButton || e.HasModifier(plEditorInputEvent::Alt))
     return plEditorInput::MayBeHandledByOthers;
 
+  // a click in the view beside the ring's layers closes it, keeping the layer
+  if (m_bRingOpen)
+  {
+    CloseRing(false, false);
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
   if (m_bDirty)
     Refresh();
 
@@ -1315,6 +1433,10 @@ plEditorInput plTerrainEditContext::DoMouseReleaseEvent(const plEditorInputEvent
 plEditorInput plTerrainEditContext::DoMouseMoveEvent(const plEditorInputEvent& e)
 {
   if (!IsEditing())
+    return plEditorInput::MayBeHandledByOthers;
+
+  // the brush stays where the ring opened, so the ring's centre shows its size there
+  if (m_bRingOpen)
     return plEditorInput::MayBeHandledByOthers;
 
   if (m_bDirty && !m_bStroke)
@@ -1387,12 +1509,23 @@ plEditorInput plTerrainEditContext::DoKeyPressEvent(const plEditorInputEvent& e)
 
   if (e.m_Key == plEditorPlatformKey::Escape)
   {
-    if (m_bStroke)
+    if (m_bRingOpen)
+      CloseRing(false, true);
+    else if (m_bStroke)
       EndStroke(true);
     else
       m_ExitRequested.Broadcast(*this);
 
     return plEditorInput::WasExclusivelyHandled;
+  }
+
+  // holding Space in the Paint tab shows the quick-pick ring
+  if (e.m_Key == plEditorPlatformKey::Space && m_Settings.m_Tab == plTerrainEditTab::Paint && !e.HasModifier(plEditorInputEvent::Control) && !e.HasModifier(plEditorInputEvent::Alt))
+  {
+    if (m_bRingOpen || e.m_bAutoRepeat)
+      return m_bRingOpen ? plEditorInput::WasExclusivelyHandled : plEditorInput::MayBeHandledByOthers;
+
+    return OpenRing() ? plEditorInput::WasExclusivelyHandled : plEditorInput::MayBeHandledByOthers;
   }
 
   // the brush follows the modifiers while it hovers
@@ -1482,10 +1615,24 @@ plEditorInput plTerrainEditContext::DoKeyPressEvent(const plEditorInputEvent& e)
   return plEditorInput::MayBeHandledByOthers;
 }
 
+plEditorInput plTerrainEditContext::DoKeyReleaseEvent(const plEditorInputEvent& e)
+{
+  if (e.m_Key == plEditorPlatformKey::Space && m_bRingOpen)
+  {
+    CloseRing(true, false);
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
+  return plEditorInput::MayBeHandledByOthers;
+}
+
 void plTerrainEditContext::DoFocusLost(bool bCancel)
 {
   if (m_bStroke)
     EndStroke(bCancel);
+
+  // the Space release goes elsewhere now
+  CloseRing(false, false);
 }
 
 //////////////////////////////////////////////////////////////////////////

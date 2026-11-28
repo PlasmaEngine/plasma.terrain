@@ -21,6 +21,9 @@ struct plTerrainEditEvent;
 ///
 /// A card follows the cursor over the terrain with the layers under the brush, strongest first.
 ///
+/// While Space is held (plTerrainEditContext::OpenRing()), the quick-pick ring shows around the brush in the view it
+/// opened in: the layers' textures on a circle, the base layer at the top and the active one outlined.
+///
 /// One panel follows each view of the window while the mode is active; it shows in the Paint tab only.
 class plTerrainLayerPanel
 {
@@ -50,12 +53,14 @@ private:
   void BuildTab(const plVec2& vView);
   void RebuildCard();
   void PlaceCard();
+  void RebuildRing();
 
   plEngineViewWidget* m_pView = nullptr;
   plTerrainEditContext* m_pContext = nullptr;
   plEditorUiEngineViewPanel* m_pPanel = nullptr;
   plEditorUiContent* m_pContent = nullptr;
   plEditorUiContent* m_pCard = nullptr;
+  plEditorUiContent* m_pRing = nullptr;
   plEventSubscriptionID m_ViewSubscription = 0;
   plEditorUiTimerGroup m_Timers;
 
@@ -65,5 +70,6 @@ private:
 
   plString m_sLayout;
   plString m_sCardLayout;
+  plString m_sRingLayout;
   plVec2 m_vCardSize = plVec2::MakeZero();
 };

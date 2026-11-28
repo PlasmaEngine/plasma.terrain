@@ -143,6 +143,40 @@ public:
   /// Collapses the layer panel to a tab at the view's edge, or brings it back. Remembered between sessions.
   void SetLayerPanelCollapsed(bool bCollapsed);
 
+  /// \name The quick-pick ring
+  ///
+  /// Holding Space in the Paint tab opens a ring of the layers around the brush (plTerrainLayerPanel draws it): the
+  /// base layer at the top, the panel's rows clockwise after it. Releasing Space over a layer picks it; over the centre
+  /// or outside, the layer stays. A click on a layer picks it and keeps the ring open, and so do 1 to 8. Esc closes it
+  /// and takes back the brush changes made while it was open.
+  ///@{
+
+  bool IsRingOpen() const { return m_bRingOpen; }
+  plEngineViewWidget* GetRingView() const { return m_bRingOpen ? m_pRingView : nullptr; }
+  plVec2 GetRingCenter() const { return m_vRingCenter; } ///< logical units of the ring's view
+
+  /// The ring's layers in order, clockwise from the top: the base layer, then GetPanelLayers().
+  void GetRingLayers(plDynamicArray<plUInt8>& out_layers) const;
+
+  /// The ring entry at a position in the ring's view, -1 over the centre or outside.
+  plInt32 FindRingEntry(const plVec2& vViewPosition) const;
+
+  /// Where entry uiEntry of uiCount sits, relative to the ring's centre.
+  static plVec2 GetRingEntryOffset(plUInt32 uiEntry, plUInt32 uiCount);
+
+  /// Opens the ring around the brush in the view the cursor is over; false where there is no brush.
+  bool OpenRing();
+
+  /// Paints with a ring entry's layer (Erase for the base layer). The ring stays open.
+  void PickRingLayer(plUInt8 uiLayer);
+
+  /// bPickUnderCursor picks the entry under the cursor first; bRevert takes back the brush changes made in the ring.
+  void CloseRing(bool bPickUnderCursor, bool bRevert);
+
+  static constexpr float s_fRingRadius = 125.0f;   ///< from the centre to the entries' centres, logical units
+  static constexpr float s_fRingEntrySize = 56.0f; ///< the entries' diameter
+  ///@}
+
   /// The layers at the vertex under the brush, strongest first, with their share 0 to 1. Empty off the terrain and in
   /// a hole (out_bHole).
   void GetUnderBrush(plDynamicArray<plUInt8>& out_layers, plDynamicArray<float>& out_shares, bool& out_bHole) const;
@@ -180,6 +214,7 @@ protected:
   virtual plEditorInput DoMouseMoveEvent(const plEditorInputEvent& e) override;
   virtual plEditorInput DoWheelEvent(const plEditorInputEvent& e) override;
   virtual plEditorInput DoKeyPressEvent(const plEditorInputEvent& e) override;
+  virtual plEditorInput DoKeyReleaseEvent(const plEditorInputEvent& e) override;
   virtual void DoFocusLost(bool bCancel) override;
 
   virtual void OnSetOwner(plEngineDocumentWindow* pOwnerWindow, plEngineViewWidget* pOwnerView) override;
@@ -283,6 +318,14 @@ private:
   plTime m_LastStrokeTime;
   plUInt32 m_uiLastStrokeDabs = 0;
   plDynamicArray<plTerrainDirtyRect> m_DabDirty;
+
+  // ring
+  bool m_bRingOpen = false;
+  plEngineViewWidget* m_pRingView = nullptr;
+  plVec2 m_vRingCenter = plVec2::MakeZero();
+  float m_fRingRadius = 0.0f;   ///< the brush when the ring opened, for Esc
+  float m_fRingStrength = 0.0f;
+  float m_fRingFalloff = 0.0f;
 
   // cursor
   plEngineViewWidget* m_pHoverView = nullptr;

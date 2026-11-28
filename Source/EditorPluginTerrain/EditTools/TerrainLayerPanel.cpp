@@ -233,8 +233,10 @@ bool plTerrainLayerPanel::FollowPanel()
   m_pPanel = pPanel;
   m_pContent = nullptr;
   m_pCard = nullptr;
+  m_pRing = nullptr;
   m_sLayout.Clear();
   m_sCardLayout.Clear();
+  m_sRingLayout.Clear();
 
   if (m_pPanel == nullptr)
     return false;
@@ -252,6 +254,10 @@ bool plTerrainLayerPanel::FollowPanel()
   plEditorUiTerrainLayerContent* pCard = PL_DEFAULT_NEW(plEditorUiTerrainLayerContent, "Terrain.UnderBrush");
   m_pCard = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pCard, plFoundation::GetDefaultAllocator()));
 
+  plEditorUiTerrainLayerContent* pRing = PL_DEFAULT_NEW(plEditorUiTerrainLayerContent, "Terrain.LayerRing");
+  pRing->m_OnElement = pContent->m_OnElement;
+  m_pRing = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pRing, plFoundation::GetDefaultAllocator()));
+
   m_fShownRadius = m_fShownStrength = m_fShownFalloff = -1.0f;
   return true;
 }
@@ -264,11 +270,14 @@ void plTerrainLayerPanel::Detach()
       m_pPanel->RemoveChild(m_pContent);
     if (m_pCard != nullptr)
       m_pPanel->RemoveChild(m_pCard);
+    if (m_pRing != nullptr)
+      m_pPanel->RemoveChild(m_pRing);
   }
 
   m_pPanel = nullptr;
   m_pContent = nullptr;
   m_pCard = nullptr;
+  m_pRing = nullptr;
 }
 
 void plTerrainLayerPanel::Activate(plStringView sElement)
@@ -281,6 +290,10 @@ void plTerrainLayerPanel::Activate(plStringView sElement)
   else if (sElement == "Layers.Expand")
   {
     m_pContext->SetLayerPanelCollapsed(false);
+  }
+  else if (ParseIndex(sElement, "Layers.RingPick_", uiLayer))
+  {
+    m_pContext->PickRingLayer(uiLayer);
   }
   else if (ParseIndex(sElement, "Layers.Lock_", uiLayer))
   {
@@ -311,6 +324,7 @@ void plTerrainLayerPanel::TerrainEditEventHandler(const plTerrainEditEvent& e)
     WriteSliders();
 
   RebuildCard();
+  RebuildRing();
 }
 
 void plTerrainLayerPanel::Poll()
@@ -320,6 +334,7 @@ void plTerrainLayerPanel::Poll()
   {
     Rebuild();
     RebuildCard();
+    RebuildRing();
     return;
   }
 
@@ -774,7 +789,7 @@ void plTerrainLayerPanel::PlaceCard()
     return;
 
   // only over the view the cursor is in, beside it so it never sits under the cursor
-  const bool bHere = m_pContext->GetHoverView() == m_pView && m_vCardSize.x > 0.0f && GetWidth(*m_pContext) > 0.0f;
+  const bool bHere = m_pContext->GetHoverView() == m_pView && m_vCardSize.x > 0.0f && GetWidth(*m_pContext) > 0.0f && !m_pContext->IsRingOpen();
   if (!bHere)
   {
     m_pPanel->SetOverlayChild(*m_pCard, plRectFloat(0, 0, 0, 0), {});
@@ -794,4 +809,151 @@ void plTerrainLayerPanel::PlaceCard()
 
   const plRectFloat cover(0.0f, 0.0f, m_vCardSize.x, m_vCardSize.y);
   m_pPanel->SetOverlayChild(*m_pCard, plRectFloat(plMath::Max(0.0f, x), plMath::Max(0.0f, y), m_vCardSize.x, m_vCardSize.y), plArrayPtr<const plRectFloat>(&cover, 1));
+}
+
+void plTerrainLayerPanel::RebuildRing()
+{
+  using namespace plEditorUi;
+
+  if (m_pRing == nullptr || !m_pRing->IsReady() || m_pPanel == nullptr)
+    return;
+
+  const bool bShow = m_pContext->GetRingView() == m_pView && m_pView != nullptr;
+  if (!bShow)
+  {
+    if (!m_sRingLayout.IsEmpty())
+    {
+      m_sRingLayout.Clear();
+      m_pPanel->SetOverlayChild(*m_pRing, plRectFloat(0, 0, 0, 0), {});
+    }
+    return;
+  }
+
+  const plTerrainEditSettings& s = m_pContext->GetSettings();
+  const plUInt8 uiBase = m_pContext->GetBaseLayer();
+  const bool bErase = s.m_PaintOp == plTerrainBrushOp::Erase;
+  const plUInt8 uiActive = bErase ? uiBase : s.m_uiLayer;
+
+  plHybridArray<plUInt8, 12> layers;
+  m_pContext->GetRingLayers(layers);
+
+  const plVec2 vCenter = m_pContext->GetRingCenter();
+
+  plStringBuilder sLayout;
+  sLayout.SetFormat("{}|{}|{}|{}|", plArgF(vCenter.x, 0), plArgF(vCenter.y, 0), uiActive, bErase);
+  for (plUInt8 uiLayer : layers)
+  {
+    const plTerrainLayerInfo info = m_pContext->GetLayerInfo(uiLayer);
+    sLayout.AppendFormat("{}:{}:{};", uiLayer, info.m_sName, info.m_sTexture);
+  }
+
+  if (sLayout == m_sRingLayout)
+    return;
+  m_sRingLayout = sLayout;
+
+  auto& board = m_pRing->GetSurface()->GetBlackboard();
+
+  // the overlay is a square around the ring; only the entries and the centre cover the view
+  constexpr float fSize = plTerrainEditContext::s_fRingEntrySize;
+  const float fReach = plTerrainEditContext::s_fRingRadius + fSize * 0.5f + 4.0f;
+  const float fSide = 2.0f * fReach;
+  const plVec2 vLocalCenter(fReach, fReach);
+
+  plUiPanel* pRoot = Panel();
+  pRoot->m_Color = plColorGammaUB(0, 0, 0, 0);
+
+  plHybridArray<plRectFloat, 16> cover;
+
+  for (plUInt32 i = 0; i < layers.GetCount(); ++i)
+  {
+    const plUInt8 uiLayer = layers[i];
+    const plTerrainLayerInfo info = m_pContext->GetLayerInfo(uiLayer);
+    const bool bActive = uiLayer == uiActive;
+    const plVec2 vEntry = vLocalCenter + plTerrainEditContext::GetRingEntryOffset(i, layers.GetCount());
+    const float x = vEntry.x - fSize * 0.5f;
+    const float y = vEntry.y - fSize * 0.5f;
+
+    plStringBuilder sName, sThumb, sTip;
+    sName.SetFormat("Layers.RingPick_{}", uiLayer);
+    sThumb.SetFormat("Layers.RingThumb_{}", uiLayer);
+
+    // the button's own colour is the entry's rim: the accent on the active layer, white under the cursor
+    plUiButton* pEntry = Button(pRoot, {}, sName);
+    pEntry->ClearChildren();
+    Place(pEntry, x, y, fSize, fSize);
+    pEntry->m_hStyle = GetGhostStyle();
+    pEntry->m_Color = bActive ? Accent() : Border();
+    pEntry->m_HoverColor = Foreground();
+    pEntry->m_PressedColor = Foreground();
+    pEntry->m_vCornerRadius = plVec4(fSize * 0.5f);
+    if (bActive)
+    {
+      pEntry->m_fShadowSize = 6.0f;
+      pEntry->m_vShadowOffset = plVec2::MakeZero();
+      pEntry->m_ShadowColor = plColorGammaUB(Accent().r, Accent().g, Accent().b, 90);
+    }
+
+    plUiPanel* pFace = Panel(pEntry);
+    Place(pFace, 2.0f, 2.0f, fSize - 4.0f, fSize - 4.0f);
+    pFace->m_Color = info.m_Swatch;
+    pFace->m_vCornerRadius = plVec4((fSize - 4.0f) * 0.5f);
+    pFace->m_bClipChildren = true;
+
+    const plString sThumbnail = info.m_sTexture.IsEmpty() ? plString() : plEditorUiThumbnailCache::Get(info.m_sTexture);
+    if (!sThumbnail.IsEmpty())
+    {
+      board.SetEntryValue(sThumb, sThumbnail);
+      plUiBoundImage* pImage = PL_DEFAULT_NEW(plUiBoundImage);
+      pImage->m_BrushMode = plUiBrushMode::Image;
+      pImage->m_sTextureBinding = sThumb;
+      pImage->m_vCornerRadius = plVec4((fSize - 4.0f) * 0.5f);
+      pFace->m_Children.PushBack(pImage);
+      Place(pImage, 0.0f, 0.0f, fSize - 4.0f, fSize - 4.0f);
+    }
+
+    plUiText* pLabel = Label(pFace, uiLayer == uiBase ? plStringView("Base") : info.m_sName.GetView(), 2.0f, fSize - 4.0f - 15.0f, fSize - 8.0f, 12.0f, plColorGammaUB(255, 255, 255), MinFontSize - 1);
+    pLabel->m_HAlign = plUiTextHAlign::Center;
+    pLabel->m_fOutlineWidth = 1.5f;
+    pLabel->m_OutlineColor = plColorGammaUB(0, 0, 0, 200);
+
+    if (uiLayer == uiBase)
+      sTip.SetFormat("Erase to {}, the base layer", info.m_sName);
+    else
+      sTip.SetFormat("Paint {} (slot {})", info.m_sName, uiLayer);
+    SetToolTip(board, sName, sTip);
+
+    cover.PushBack(plRectFloat(x, y, fSize, fSize));
+  }
+
+  // the centre: what the brush paints now
+  {
+    constexpr float fWidth = 168.0f;
+    constexpr float fHeight = 58.0f;
+    const float x = vLocalCenter.x - fWidth * 0.5f;
+    const float y = vLocalCenter.y - fHeight * 0.5f;
+
+    plUiPanel* pCentre = Panel(pRoot);
+    Place(pCentre, x, y, fWidth, fHeight);
+    pCentre->m_Color = Background();
+    pCentre->m_fBorderWidth = 1.0f;
+    pCentre->m_BorderColor = Line();
+    pCentre->m_vCornerRadius = plVec4(10);
+
+    const plTerrainLayerInfo active = m_pContext->GetLayerInfo(uiActive);
+    plStringBuilder sActive;
+    sActive.SetFormat(bErase ? "Erase to {}" : "{}", active.m_sName);
+    plUiText* pName = Label(pCentre, sActive, 10.0f, 7.0f, fWidth - 20.0f, 18.0f, Foreground(), FontSize - 1);
+    pName->m_hFont = GetStrongFont();
+    pName->m_HAlign = plUiTextHAlign::Center;
+
+    plUiText* pHint = Label(pCentre, "Let go of Space on a layer to pick it", 6.0f, 26.0f, fWidth - 12.0f, 13.0f, Muted(), MinFontSize);
+    pHint->m_HAlign = plUiTextHAlign::Center;
+    plUiText* pHint2 = Label(pCentre, "Click keeps the ring open \xC2\xB7 Esc cancels", 6.0f, 39.0f, fWidth - 12.0f, 13.0f, Dim(), MinFontSize);
+    pHint2->m_HAlign = plUiTextHAlign::Center;
+
+    cover.PushBack(plRectFloat(x, y, fWidth, fHeight));
+  }
+
+  m_pRing->SetDocument(Finish(pRoot));
+  m_pPanel->SetOverlayChild(*m_pRing, plRectFloat(vCenter.x - fReach, vCenter.y - fReach, fSide, fSide), cover);
 }
