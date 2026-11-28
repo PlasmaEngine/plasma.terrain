@@ -235,27 +235,37 @@ plUiPanel* plTerrainSidePanel::Build(const plTerrainSidePanelDesc& desc, const p
     pLine->m_Color = Line();
   }
 
-  // as many rows as fit above the Brush section; the footer rows always show
+  // the rows scroll (mouse wheel) in the space above the Brush section; the footer rows always show
   const float fBrushHeight = 1.0f + SideHeaderHeight + (desc.m_Settings.GetCount() + 3) * SliderRowHeight + NoteHeight;
   const float fActions = desc.m_Actions.IsEmpty() ? 0.0f : ActionHeight + SideRowGap;
   const float fFooter = desc.m_FooterRows.GetCount() * (SideRowHeight + SideRowGap) + (desc.m_FooterRows.IsEmpty() ? 0.0f : FooterGap);
-  const float fRowsSpace = vView.y - SideHeaderHeight - 2.0f * RowsPadding - fBrushHeight - fFooter - fActions;
-  const plUInt32 uiFit = static_cast<plUInt32>(plMath::Max(0.0f, (fRowsSpace + SideRowGap) / (SideRowHeight + SideRowGap)));
-  const plUInt32 uiShown = plMath::Min(uiFit, desc.m_Rows.GetCount());
+  const float fRowsSpace = plMath::Max(SideRowHeight, vView.y - SideHeaderHeight - 2.0f * RowsPadding - fBrushHeight - fFooter - fActions);
+  const float fRowsHeight = desc.m_Rows.GetCount() * (SideRowHeight + SideRowGap);
+  const bool bScrolls = fRowsHeight > fRowsSpace;
+  const float fListHeight = plMath::Min(fRowsHeight, fRowsSpace);
 
   float y = SideHeaderHeight + RowsPadding;
-  for (plUInt32 i = 0; i < uiShown; ++i)
+  if (!desc.m_Rows.IsEmpty())
   {
-    Row(pRoot, desc.m_Rows[i], y, fWidth, ref_board);
-    y += SideRowHeight + SideRowGap;
-  }
+    plUiScrollView* pList = PL_DEFAULT_NEW(plUiScrollView);
+    pRoot->m_Children.PushBack(pList);
+    pList->m_sName = plStringBuilder("Side.Rows.", desc.m_sTitle);
+    Place(pList, 0.0f, y, fWidth, fListHeight);
+    pList->m_fSpacing = SideRowGap;
+    pList->m_fScrollSpeed = SideRowHeight + SideRowGap;
+    pList->m_bShowScrollbar = bScrolls;
+    pList->m_Color = plColorGammaUB(0, 0, 0, 0);
 
-  if (uiShown < desc.m_Rows.GetCount())
-  {
-    plStringBuilder sMore;
-    sMore.SetFormat("{} more {} do not fit", desc.m_Rows.GetCount() - uiShown, desc.m_sMoreNoun);
-    Label(pRoot, sMore, RowsPadding + RowPadding, y, fWidth - 2.0f * RowsPadding, 16.0f, Dim(), FontSize - 2);
-    y += 16.0f;
+    const float fRowWidth = bScrolls ? fWidth - ScrollbarGutter + RowsPadding : fWidth;
+    for (const plTerrainSidePanelRow& row : desc.m_Rows)
+    {
+      // each row in its own box, so its lock sits beside it inside the list
+      plUiPanel* pBox = Panel(pList);
+      pBox->m_vOffsets.w = SideRowHeight;
+      pBox->m_Color = plColorGammaUB(0, 0, 0, 0);
+      Row(pBox, row, 0.0f, fRowWidth, ref_board);
+    }
+    y += fListHeight;
   }
 
   if (!desc.m_FooterRows.IsEmpty())

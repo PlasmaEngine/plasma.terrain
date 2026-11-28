@@ -5,6 +5,10 @@
 #include <EditorPluginTerrain/Brushes/TerrainBrushAsset.h>
 #include <EditorPluginTerrain/Brushes/TerrainBrushPatterns.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditContext.h>
+#include <EditorPluginTerrain/EditTools/TerrainThumbnails.h>
+#include <Foundation/IO/MemoryStream.h>
+#include <Foundation/Serialization/ReflectionSerializer.h>
+#include <Foundation/Utilities/AssetFileHeader.h>
 #include <Foundation/IO/OSFile.h>
 #include <ToolsFoundation/Object/ObjectAccessorBase.h>
 #include <ToolsFoundation/Project/ToolsProject.h>
@@ -85,6 +89,40 @@ namespace
     return pDocument->SaveDocument();
   }
 
+  /// The asset browser's thumbnail of a brush asset when it made one, else the brush drawn from its transformed preset.
+  plString GetBrushAssetThumbnail(const plSubAsset& asset)
+  {
+    plAssetDocumentManager* pManager = static_cast<plAssetDocumentManager*>(asset.m_pAssetInfo->m_pDocumentTypeDescriptor->m_pManager);
+    const plString sDocument = asset.m_pAssetInfo->m_Path.GetAbsolutePath();
+
+    const plString sCurator = pManager->GenerateResourceThumbnailPath(sDocument);
+    if (plOSFile::ExistsFile(sCurator))
+      return sCurator;
+
+    const plString sOutput = pManager->GetAbsoluteOutputFileName(asset.m_pAssetInfo->m_pDocumentTypeDescriptor, sDocument, "");
+    plFileStats stats;
+    if (plOSFile::GetFileStats(sOutput, stats).Failed())
+      return {};
+
+    plOSFile file;
+    if (file.Open(sOutput, plFileOpenMode::Read).Failed())
+      return {};
+    plDataBuffer data;
+    file.ReadAll(data);
+    plRawMemoryStreamReader reader(data.GetData(), data.GetCount());
+
+    plAssetFileHeader header;
+    if (header.Read(reader).Failed())
+      return {};
+
+    plTerrainBrushPreset preset;
+    plReflectionSerializer::ReadObjectPropertiesFromBinary(reader, *plGetStaticRTTI<plTerrainBrushPreset>(), &preset);
+
+    plStringBuilder sKey, sGuid;
+    sKey.SetFormat("asset-{}-{}", plConversionUtils::ToString(asset.m_Data.m_Guid, sGuid), stats.m_LastModificationTime.GetInt64(plSIUnitOfTime::Second));
+    return plTerrainThumbnails::ForBrush(preset, sKey);
+  }
+
   /// Opens the asset's document without a window (or takes the open one); bOwned tells whether to close it after.
   plTerrainBrushAssetDocument* OpenBrushDocument(plStringView sAsset, bool& out_bOwned)
   {
@@ -121,6 +159,10 @@ void plTerrainEditContext::GetBrushRows(plDynamicArray<BrushRow>& out_rows) cons
     BrushRow& row = out_rows.ExpandAndGetRef();
     row.m_Kind = builtIn.m_Kind;
     row.m_sName = builtIn.m_szName;
+
+    plTerrainBrushPreset preset;
+    preset.m_Kind = builtIn.m_Kind;
+    row.m_sThumbnail = plTerrainThumbnails::ForBrush(preset, plStringBuilder("builtin-", builtIn.m_szName, "-1"));
   }
 
   if (plAssetCurator::GetSingleton() == nullptr)
@@ -141,7 +183,7 @@ void plTerrainEditContext::GetBrushRows(plDynamicArray<BrushRow>& out_rows) cons
       plStringBuilder sGuid;
       row.m_sAsset = plConversionUtils::ToString(asset.m_Data.m_Guid, sGuid);
       row.m_sName = asset.GetName();
-      row.m_sThumbnail = static_cast<plAssetDocumentManager*>(asset.m_pAssetInfo->m_pDocumentTypeDescriptor->m_pManager)->GenerateResourceThumbnailPath(asset.m_pAssetInfo->m_Path.GetAbsolutePath());
+      row.m_sThumbnail = GetBrushAssetThumbnail(asset);
     }
   }
 

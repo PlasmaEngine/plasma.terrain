@@ -2,6 +2,7 @@
 
 #include <EditorFramework/Assets/AssetCurator.h>
 #include <EditorPluginTerrain/EditTools/TerrainLayerSource.h>
+#include <EditorPluginTerrain/EditTools/TerrainThumbnails.h>
 #include <Foundation/IO/OSFile.h>
 #include <Foundation/Utilities/ConversionUtils.h>
 #include <Texture/Image/Image.h>
@@ -199,6 +200,7 @@ namespace
           plEditorApp::GetSingleton()->MakeDataDirectoryRelativePathAbsolute(sAbsolute);
 
           info.m_sTexture = sAbsolute;
+          info.m_sThumbnail = plTerrainThumbnails::ForImage(sAbsolute);
           info.m_sName = NameFromFile(sAbsolute);
           if (AverageColor(sAbsolute, info.m_Swatch))
             continue;

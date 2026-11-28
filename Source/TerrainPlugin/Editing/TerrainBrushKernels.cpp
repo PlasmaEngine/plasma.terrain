@@ -54,6 +54,20 @@ namespace
 
   plUInt64 Pack(const Slots& s) { return plTerrainTileData::PackLayers(s.m_Index, s.m_Weight); }
 
+  /// A layer's share of packed layers, 0 to 1.
+  float PackedLayerShare(plUInt64 uiPacked, plUInt8 uiLayer)
+  {
+    const Slots s = Unpack(uiPacked);
+    plUInt32 uiWeight = 0, uiTotal = 0;
+    for (plUInt32 i = 0; i < 3; ++i)
+    {
+      uiTotal += s.m_Weight[i];
+      if (s.m_Index[i] == uiLayer)
+        uiWeight += s.m_Weight[i];
+    }
+    return uiTotal > 0 ? static_cast<float>(uiWeight) / uiTotal : 0.0f;
+  }
+
   /// Sorts the slots by weight, strongest first.
   void SortSlots(Slots& s)
   {
@@ -303,9 +317,23 @@ plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTile
 
       // a pattern on Paint and Erase paints through it
       const bool bMasked = stamp.m_pPattern != nullptr && (op == plTerrainBrushOp::Paint || op == plTerrainBrushOp::Erase);
-      const float fEffect = fStrength * w * (bMasked ? stamp.m_PatternMapping.Evaluate(*stamp.m_pPattern, vWorld, stamp.m_vCenter, stamp.m_fRadius) : 1.0f);
+      const float fMask = bMasked ? stamp.m_PatternMapping.Evaluate(*stamp.m_pPattern, vWorld, stamp.m_vCenter, stamp.m_fRadius) : 1.0f;
+      float fEffect = fStrength * w * fMask;
       if (bMasked && fEffect <= 0.0f)
         continue;
+
+      // and holds within a stroke, as Pattern does: the layer goes toward its weight at the stroke's start plus the
+      // pattern's share of the rest, never past it, so the pattern stays visible however long the stroke rubs
+      if (bMasked && pStrokeBase != nullptr && pStrokeBase->GetCellsPerSide() == ref_tile.GetCellsPerSide() && pStrokeBase->HasLayers() && ref_tile.HasLayers())
+      {
+        const plUInt8 uiPainted = op == plTerrainBrushOp::Paint ? stamp.m_uiLayer : stamp.m_uiBaseLayer;
+        const float fBase = PackedLayerShare(pStrokeBase->GetLayers(x, y), uiPainted);
+        const float fNow = PackedLayerShare(ref_tile.GetLayers(x, y), uiPainted);
+        const float fTarget = fBase + (1.0f - fBase) * fMask;
+        if (fNow >= fTarget - 0.002f)
+          continue;
+        fEffect = (fTarget - fNow) * plMath::Min(1.0f, fStrength * w);
+      }
 
       if (bLayers)
       {

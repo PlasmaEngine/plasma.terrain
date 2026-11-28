@@ -438,7 +438,6 @@ void plTerrainLayerPanel::FillDesc(plTerrainSidePanelDesc& out_desc, plTerrainSi
 
     out_desc.m_sTitle = "Brushes";
     out_desc.m_sCollapseElement = "Layers.Collapse";
-    out_desc.m_sMoreNoun = "brushes";
     plStringBuilder sCount;
     sCount.SetFormat(rows.GetCount() == 1 ? "{} brush" : "{} brushes", rows.GetCount());
     out_desc.m_sCount = sCount;
@@ -488,7 +487,6 @@ void plTerrainLayerPanel::FillDesc(plTerrainSidePanelDesc& out_desc, plTerrainSi
 
     out_desc.m_sTitle = "Layers";
     out_desc.m_sCollapseElement = "Layers.Collapse";
-    out_desc.m_sMoreNoun = "layers";
     plStringBuilder sCount;
     sCount.SetFormat(layers.GetCount() + 1 == 1 ? "{} layer" : "{} layers", layers.GetCount() + 1);
     out_desc.m_sCount = sCount;
@@ -501,7 +499,7 @@ void plTerrainLayerPanel::FillDesc(plTerrainSidePanelDesc& out_desc, plTerrainSi
       plTerrainSidePanelRow row;
       plStringBuilder s1, s2;
       row.m_sName = info.m_sName;
-      row.m_sThumbnailFile = info.m_sTexture;
+      row.m_sThumbnailFile = info.m_sThumbnail;
       row.m_Swatch = info.m_Swatch;
       row.m_uiKey = uiKey;
       row.m_fBar = fShare;
@@ -811,7 +809,7 @@ void plTerrainLayerPanel::RebuildRing()
         const plTerrainLayerInfo info = m_pContext->GetLayerInfo(uiEntry);
         item.m_sName = info.m_sName;
         item.m_sLabel = uiEntry == uiBase ? plString("Base") : info.m_sName;
-        item.m_sTexture = info.m_sTexture;
+        item.m_sTexture = info.m_sThumbnail;
         item.m_Swatch = info.m_Swatch;
         item.m_bActive = uiEntry == uiActive;
         if (uiEntry == uiBase)

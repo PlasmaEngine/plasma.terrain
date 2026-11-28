@@ -12,6 +12,7 @@ struct plTerrainLayerInfo
   plString m_sName;        ///< e.g. "Dirt 03"; "Layer 5" when the material says nothing about the layer
   plColorGammaUB m_Swatch; ///< the layer's average colour, or a fixed colour per index
   plString m_sTexture;     ///< the image the name and swatch come from; empty for the fallback
+  plString m_sThumbnail;   ///< a small copy of that image for the panels (plTerrainThumbnails); empty for the fallback
 };
 
 /// \brief The paint layers of a terrain material, as the Terrain mode lists them.

@@ -428,7 +428,7 @@ void plTerrainEditStrip::Rebuild()
     Chip& shown = AddChip(chips, "LayerShown", sLabel, {}, sTip, false, true);
     shown.m_bSwatch = true;
     shown.m_Swatch = active.m_Swatch;
-    shown.m_sThumbnail = active.m_sTexture;
+    shown.m_sThumbnail = active.m_sThumbnail;
   }
   else if (s.m_Tab == plTerrainEditTab::Holes)
   {

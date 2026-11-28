@@ -478,3 +478,51 @@ PL_CREATE_SIMPLE_TEST(TerrainPatternErosion, ErodeAcrossTiles)
   for (plUInt32 t = 0; t < 4; ++t)
     PL_TEST_INT(again[t].ComputeHash(), tiles[t].ComputeHash());
 }
+
+PL_CREATE_SIMPLE_TEST(TerrainPatternErosion, PatternPaintHoldsWithinStroke)
+{
+  // many dabs at one spot paint the layer up to the pattern and no further, so the pattern stays readable
+  plTerrainPattern pattern;
+  pattern.MakeBuiltIn(plTerrainPatternShape::Cells, 128);
+
+  plTerrainTileData held;
+  held.Reset(64);
+  held.EnsureLayers(0);
+  plTerrainTileData piled = held;
+  const plTerrainTileData base = held;
+
+  plTerrainBrushStamp stamp;
+  stamp.m_Op = plTerrainBrushOp::Paint;
+  stamp.m_vCenter = plVec2(32.0f, 32.0f);
+  stamp.m_fRadius = 16.0f;
+  stamp.m_fSoftness = 0.0f;
+  stamp.m_fStrength = 0.5f;
+  stamp.m_uiLayer = 2;
+  stamp.m_pPattern = &pattern;
+
+  for (plUInt32 k = 0; k < 30; ++k)
+  {
+    plTerrainApplyStamp(held, plVec2::MakeZero(), 1.0f, stamp, {}, &base);
+    plTerrainApplyStamp(piled, plVec2::MakeZero(), 1.0f, stamp);
+  }
+
+  plUInt32 uiChecked = 0, uiPiledOver = 0;
+  for (plUInt32 y = 20; y <= 44; ++y)
+  {
+    for (plUInt32 x = 20; x <= 44; ++x)
+    {
+      const plVec2 vWorld(static_cast<float>(x), static_cast<float>(y));
+      if ((vWorld - stamp.m_vCenter).GetLength() >= stamp.m_fRadius - 2.5f)
+        continue;
+
+      const float fMask = stamp.m_PatternMapping.Evaluate(pattern, vWorld, stamp.m_vCenter, stamp.m_fRadius);
+      PL_TEST_FLOAT(PatternLayerWeight(held.GetLayers(x, y), 2) / 255.0f, fMask, 0.02f);
+      uiPiledOver += PatternLayerWeight(piled.GetLayers(x, y), 2) / 255.0f > fMask + 0.2f ? 1 : 0;
+      ++uiChecked;
+    }
+  }
+
+  // without the stroke's start the soft parts of the pattern fill up
+  PL_TEST_BOOL(uiChecked > 100);
+  PL_TEST_BOOL_MSG(uiPiledOver > uiChecked / 10, "%u of %u vertices piled over the pattern", uiPiledOver, uiChecked);
+}

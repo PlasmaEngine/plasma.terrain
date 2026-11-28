@@ -49,7 +49,6 @@ struct plTerrainSidePanelDesc
   plString m_sTitle;            ///< "Layers"
   plString m_sCount;            ///< "6 layers"
   plString m_sCollapseElement;
-  plString m_sMoreNoun;         ///< "layers": "3 more layers do not fit"
   plHybridArray<plTerrainSidePanelRow, 16> m_Rows;
   plHybridArray<plTerrainSidePanelRow, 1> m_FooterRows;
   plHybridArray<plTerrainSidePanelSetting, 2> m_Actions; ///< buttons under the rows: label and element

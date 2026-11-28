@@ -1051,7 +1051,8 @@ void plTerrainEditContext::ContinueStroke(const Hit& hit)
 
   // dabs along the way, so a fast stroke stays continuous; Stamp patterns go one copy apart
   float fSpacing = plMath::Max(m_Settings.m_fRadius * s_fDabSpacing, 0.05f);
-  if (m_StrokeOp == plTerrainBrushOp::Pattern && !m_Settings.m_Brush.m_bPatternTile)
+  const bool bPaintPattern = (m_StrokeOp == plTerrainBrushOp::Paint || m_StrokeOp == plTerrainBrushOp::Erase) && m_Settings.m_Brush.m_bPaintThroughPattern;
+  if ((m_StrokeOp == plTerrainBrushOp::Pattern || bPaintPattern) && !m_Settings.m_Brush.m_bPatternTile)
     fSpacing = plMath::Max(fSpacing, 2.0f * m_Settings.m_fRadius * m_Settings.m_Brush.m_fPatternScale);
   const plVec2 vTarget = hit.m_vPosition.GetAsVec2();
   const plVec2 vDelta = vTarget - m_vLastDab;
