@@ -24,8 +24,8 @@ namespace
   {
     const plIReflectedTypeAccessor& acc = pComponent->GetTypeAccessor();
     plStringBuilder s;
-    s.SetFormat("{}|{}|{}|{}|{}|{}|{}", acc.GetValue("Resolution").ConvertTo<plString>(), acc.GetValue("HeightImage").ConvertTo<plString>(), acc.GetValue("LayerImage").ConvertTo<plString>(),
-      acc.GetValue("HeightImageOffset").ConvertTo<plString>(), acc.GetValue("HeightImageSize").ConvertTo<plString>(), acc.GetValue("HeightScale").ConvertTo<plString>(), acc.GetValue("MaterialIndex").ConvertTo<plString>());
+    s.SetFormat("{}|{}|{}|{}|{}|{}|{}", acc.GetValue("Resolution").ConvertTo<plString>(), acc.GetValue("HeightImage").ConvertTo<plString>(), acc.GetValue("LayerMap").ConvertTo<plString>(),
+      acc.GetValue("HeightImageOffset").ConvertTo<plString>(), acc.GetValue("HeightImageSize").ConvertTo<plString>(), acc.GetValue("HeightScale").ConvertTo<plString>(), acc.GetValue("BaseMaterialIndex").ConvertTo<plString>());
     return s;
   }
 
@@ -145,9 +145,9 @@ plSharedPtr<plTerrainTileStore::Tile> plTerrainTileStore::GetTile(plGameObjectDo
     if (tile.m_bDirty && tile.m_Data.GetCellsPerSide() == uiCells)
     {
       tile.m_sHeightImage = pComponent->GetTypeAccessor().GetValue("HeightImage").ConvertTo<plString>();
-      tile.m_sLayerImage = pComponent->GetTypeAccessor().GetValue("LayerImage").ConvertTo<plString>();
+      tile.m_sLayerImage = pComponent->GetTypeAccessor().GetValue("LayerMap").ConvertTo<plString>();
       tile.m_fHeightScale = pComponent->GetTypeAccessor().GetValue("HeightScale").ConvertTo<float>();
-      tile.m_uiBaseLayer = pComponent->GetTypeAccessor().GetValue("MaterialIndex").ConvertTo<plUInt8>();
+      tile.m_uiBaseLayer = pComponent->GetTypeAccessor().GetValue("BaseMaterialIndex").ConvertTo<plUInt8>();
       return *pExisting;
     }
 
@@ -188,9 +188,9 @@ plStatus plTerrainTileStore::ReadTile(Tile& ref_tile, const plDocumentObject* pC
   }
 
   ref_tile.m_sHeightImage = acc.GetValue("HeightImage").ConvertTo<plString>();
-  ref_tile.m_sLayerImage = acc.GetValue("LayerImage").ConvertTo<plString>();
+  ref_tile.m_sLayerImage = acc.GetValue("LayerMap").ConvertTo<plString>();
   ref_tile.m_fHeightScale = acc.GetValue("HeightScale").ConvertTo<float>();
-  ref_tile.m_uiBaseLayer = acc.GetValue("MaterialIndex").ConvertTo<plUInt8>();
+  ref_tile.m_uiBaseLayer = acc.GetValue("BaseMaterialIndex").ConvertTo<plUInt8>();
   const plVec2 vOffset = acc.GetValue("HeightImageOffset").ConvertTo<plVec2>();
   const plVec2 vSize = acc.GetValue("HeightImageSize").ConvertTo<plVec2>();
 
@@ -434,7 +434,7 @@ plStatus plTerrainTileStore::Adopt(Tile& ref_tile, plObjectAccessorBase* pAccess
     plString sGuid;
     PL_SUCCEED_OR_RETURN(CreateImageDataAsset(sFile, sGuid));
     ref_tile.m_sLayerImage = sGuid;
-    PL_SUCCEED_OR_RETURN(pAccessor->SetValueByName(pComponent, "LayerImage", sGuid.GetView()));
+    PL_SUCCEED_OR_RETURN(pAccessor->SetValueByName(pComponent, "LayerMap", sGuid.GetView()));
   }
 
   // the component reads what the store holds; only the next save writes newer edits
