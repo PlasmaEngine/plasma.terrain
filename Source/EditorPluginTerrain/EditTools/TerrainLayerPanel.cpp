@@ -234,9 +234,11 @@ bool plTerrainLayerPanel::FollowPanel()
   m_pContent = nullptr;
   m_pCard = nullptr;
   m_pRing = nullptr;
+  m_pLegend = nullptr;
   m_sLayout.Clear();
   m_sCardLayout.Clear();
   m_sRingLayout.Clear();
+  m_sLegendLayout.Clear();
 
   if (m_pPanel == nullptr)
     return false;
@@ -260,6 +262,9 @@ bool plTerrainLayerPanel::FollowPanel()
   { ReadSliders(m_pRing, m_RingSliders); };
   m_pRing = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pRing, plFoundation::GetDefaultAllocator()));
 
+  plEditorUiTerrainLayerContent* pLegend = PL_DEFAULT_NEW(plEditorUiTerrainLayerContent, "Terrain.PaintKeys");
+  m_pLegend = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pLegend, plFoundation::GetDefaultAllocator()));
+
   m_PanelSliders = ShownSliders();
   m_RingSliders = ShownSliders();
   return true;
@@ -275,12 +280,15 @@ void plTerrainLayerPanel::Detach()
       m_pPanel->RemoveChild(m_pCard);
     if (m_pRing != nullptr)
       m_pPanel->RemoveChild(m_pRing);
+    if (m_pLegend != nullptr)
+      m_pPanel->RemoveChild(m_pLegend);
   }
 
   m_pPanel = nullptr;
   m_pContent = nullptr;
   m_pCard = nullptr;
   m_pRing = nullptr;
+  m_pLegend = nullptr;
 }
 
 void plTerrainLayerPanel::Activate(plStringView sElement)
@@ -328,6 +336,7 @@ void plTerrainLayerPanel::TerrainEditEventHandler(const plTerrainEditEvent& e)
 
   RebuildCard();
   RebuildRing();
+  RebuildLegend();
   WriteSliders(m_pRing, m_RingSliders);
 }
 
@@ -339,12 +348,15 @@ void plTerrainLayerPanel::Poll()
     Rebuild();
     RebuildCard();
     RebuildRing();
+    RebuildLegend();
     return;
   }
 
   // the coverage changes with strokes and the height with the view
   if (m_pContent != nullptr && ComputeLayout() != m_sLayout)
     Rebuild();
+
+  RebuildLegend();
 }
 
 void plTerrainLayerPanel::ReadSliders(plEditorUiContent* pContent, ShownSliders& ref_shown)
@@ -1029,4 +1041,87 @@ void plTerrainLayerPanel::RebuildRing()
   m_pRing->SetDocument(Finish(pRoot));
   WriteSliders(m_pRing, m_RingSliders);
   m_pPanel->SetOverlayChild(*m_pRing, plRectFloat(vCenter.x - fReach, vCenter.y - fReach, fSide, fSide), cover);
+}
+
+void plTerrainLayerPanel::RebuildLegend()
+{
+  using namespace plEditorUi;
+
+  if (m_pLegend == nullptr || !m_pLegend->IsReady() || m_pPanel == nullptr || m_pView == nullptr)
+    return;
+
+  // the Paint tab's keys, in the view's bottom-left corner beside the panel
+  const plVec2 vView = m_pView->GetViewportSize();
+  const bool bShow = GetWidth(*m_pContext) > 0.0f && vView.x > GetWidth(*m_pContext) + 420.0f && vView.y > 200.0f;
+
+  plStringBuilder sLayout;
+  sLayout.SetFormat("{}|{}|", bShow, plMath::RoundToInt(vView.y));
+  if (sLayout == m_sLegendLayout)
+    return;
+  m_sLegendLayout = sLayout;
+
+  if (!bShow)
+  {
+    m_pPanel->SetOverlayChild(*m_pLegend, plRectFloat(0, 0, 0, 0), {});
+    return;
+  }
+
+  struct Entry
+  {
+    const char* m_Keys[2];
+    plUInt32 m_uiKeys;
+    const char* m_szLabel;
+  };
+
+  const Entry entries[] = {
+    {{"1", "8"}, 2, "layer"},
+    {{"Space", nullptr}, 1, "hold: ring"},
+    {{"[", "]"}, 2, "radius"},
+    {{"Ctrl", nullptr}, 1, "drag erases"},
+    {{"Alt", nullptr}, 1, "camera"},
+  };
+
+  constexpr float fHeight = 26.0f;
+  constexpr plUInt32 uiFontSize = FontSize - 2;
+
+  plUiPanel* pRoot = Panel();
+  pRoot->m_Color = Background();
+  pRoot->m_fBorderWidth = 1.0f;
+  pRoot->m_BorderColor = Line();
+  pRoot->m_vCornerRadius = plVec4(6);
+
+  float x = 8.0f;
+  for (plUInt32 e = 0; e < PL_ARRAY_SIZE(entries); ++e)
+  {
+    const Entry& entry = entries[e];
+    if (e > 0)
+    {
+      Label(pRoot, "\xC2\xB7", x, 0.0f, 10.0f, fHeight, Dim(), uiFontSize);
+      x += 12.0f;
+    }
+
+    for (plUInt32 k = 0; k < entry.m_uiKeys; ++k)
+    {
+      // 1 to 8 is a range; [ and ] are two keys
+      if (k > 0)
+      {
+        Label(pRoot, entry.m_Keys[0][0] == '1' ? "\xE2\x80\x93" : " ", x, 0.0f, 8.0f, fHeight, Dim(), uiFontSize);
+        x += 8.0f;
+      }
+
+      const float fKey = plMath::Ceil(MeasureCodeText(entry.m_Keys[k], MinFontSize)) + 8.0f;
+      BuildKeyCap(pRoot, entry.m_Keys[k], x + (fKey - s_fKeyColumn) * 0.5f, (fHeight - s_fKeyHeight) * 0.5f);
+      x += fKey;
+    }
+
+    const float fLabel = plMath::Ceil(MeasureText(entry.m_szLabel, uiFontSize)) + 2.0f;
+    Label(pRoot, entry.m_szLabel, x + 5.0f, 0.0f, fLabel, fHeight, Muted(), uiFontSize);
+    x += 5.0f + fLabel + 4.0f;
+  }
+
+  const float fWidth = x + 4.0f;
+  m_pLegend->SetDocument(Finish(pRoot));
+
+  const plRectFloat cover(0.0f, 0.0f, fWidth, fHeight);
+  m_pPanel->SetOverlayChild(*m_pLegend, plRectFloat(10.0f, vView.y - 10.0f - fHeight, fWidth, fHeight), plArrayPtr<const plRectFloat>(&cover, 1));
 }

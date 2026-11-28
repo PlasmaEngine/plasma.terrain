@@ -8,6 +8,7 @@
 #include <EditorPluginTerrain/EditTools/TerrainLayerPanel.h>
 #include <EditorUi/Content.h>
 #include <EditorUi/Surface.h>
+#include <EditorUi/Tiles.h>
 #include <EditorUi/Widgets.h>
 #include <GameUiPlugin/Components/UiMessages.h>
 #include <GameUiPlugin/Elements/UiElements.h>
@@ -29,7 +30,6 @@ namespace
   constexpr plUInt32 s_uiChipFontSize = plEditorUi::FontSize - 1;
   constexpr plUInt32 s_uiKeyFontSize = plEditorUi::MinFontSize;
   constexpr plUInt32 s_uiInfoFontSize = plEditorUi::FontSize - 2;
-  constexpr plUInt32 s_uiCoverageChips = 6;
 
   struct Chip
   {
@@ -41,9 +41,10 @@ namespace
     bool m_bSeparatorBefore = false;
     bool m_bSwatch = false;          ///< a paint layer chip: a square of the layer's colour before the label
     plColorGammaUB m_Swatch;
+    plString m_sThumbnail;           ///< the layer's image, shown over the swatch; empty for none
   };
 
-  constexpr float s_fSwatchSize = 12.0f;
+  constexpr float s_fSwatchSize = 18.0f;
 
   void Place(plUiElement* pElement, float x, float y, float fWidth, float fHeight)
   {
@@ -115,6 +116,21 @@ namespace
       pSwatch->m_vCornerRadius = plVec4(3);
       pSwatch->m_fBorderWidth = 1.0f;
       pSwatch->m_BorderColor = Line();
+      pSwatch->m_bContentEdge = true;
+
+      const plString sThumbnail = chip.m_sThumbnail.IsEmpty() ? plString() : plEditorUiThumbnailCache::Get(chip.m_sThumbnail);
+      if (!sThumbnail.IsEmpty())
+      {
+        const plStringBuilder sBinding(chip.m_sName, ".Thumb");
+        ref_board.SetEntryValue(sBinding, sThumbnail);
+
+        plUiBoundImage* pImage = PL_DEFAULT_NEW(plUiBoundImage);
+        pImage->m_BrushMode = plUiBrushMode::Image;
+        pImage->m_sTextureBinding = sBinding;
+        pImage->m_vCornerRadius = plVec4(3);
+        pSwatch->m_Children.PushBack(pImage);
+        Place(pImage, 0.0f, 0.0f, s_fSwatchSize, s_fSwatchSize);
+      }
       fX += s_fSwatchSize + 6.0f;
     }
 
@@ -301,18 +317,8 @@ void plTerrainEditStrip::ActivateChip(plStringView sChip)
     m_pContext->SetOp(plTerrainBrushOp::Hole);
   else if (sChip == "Strip.Fill")
     m_pContext->SetOp(plTerrainBrushOp::FillHole);
-  else if (sChip == "Strip.LayerDown")
-    m_pContext->SetLayer(s.m_uiLayer > 0 ? s.m_uiLayer - 1 : 0);
-  else if (sChip == "Strip.LayerUp")
-    m_pContext->SetLayer(s.m_uiLayer < 31 ? s.m_uiLayer + 1 : 31);
-  else if (sChip.StartsWith("Strip.Layer_"))
-  {
-    plUInt32 uiLayer = 0;
-    plStringView sNumber = sChip;
-    sNumber.Shrink(12, 0);
-    if (plConversionUtils::StringToUInt(sNumber, uiLayer).Succeeded())
-      m_pContext->SetLayer(static_cast<plUInt8>(uiLayer));
-  }
+  else if (sChip == "Strip.LayerShown" && m_pContext->GetSettings().m_bLayerPanelCollapsed)
+    m_pContext->SetLayerPanelCollapsed(false); // the layers to pick from
   else if (sChip == "Strip.NoiseFiner")
     m_pContext->SetNoiseScale(s.m_fNoiseScale / 1.5f);
   else if (sChip == "Strip.NoiseCoarser")
@@ -465,35 +471,21 @@ void plTerrainEditStrip::Rebuild()
   }
   else if (s.m_Tab == plTerrainEditTab::Paint)
   {
-    AddChip(chips, "PaintLayer", "Paint", "1", "Add the layer (1); Ctrl erases", s.m_PaintOp == plTerrainBrushOp::Paint, true);
-    AddChip(chips, "Erase", "Erase", "2", "Take layers back to the tile's base layer (2); Ctrl paints", s.m_PaintOp == plTerrainBrushOp::Erase);
+    // 1 to 8 pick the layer panel's rows in this tab; Ctrl swaps Paint and Erase while held
+    AddChip(chips, "PaintLayer", "Paint", {}, "Paint the active layer; Ctrl erases", s.m_PaintOp == plTerrainBrushOp::Paint, true);
+    AddChip(chips, "Erase", "Erase to base", {}, "Take layers back to the tiles' base layer, what unpainted ground shows; Ctrl paints", s.m_PaintOp == plTerrainBrushOp::Erase);
 
-    // the layer Paint adds, by name and colour; the strip's font has no arrow glyphs, so plain < and >
-    const plTerrainLayerInfo active = m_pContext->GetLayerInfo(s.m_uiLayer);
+    // what a stroke paints, with its texture; the panel and the ring pick another
+    const bool bErase = s.m_PaintOp == plTerrainBrushOp::Erase;
     const plUInt8 uiBase = m_pContext->GetBaseLayer();
-    plStringBuilder sTip;
-    sTip.SetFormat("The layer Paint adds: {} (layer {} of the terrain material){}", active.m_sName, s.m_uiLayer, s.m_uiLayer == uiBase ? ", the tiles' base layer" : "");
-    AddChip(chips, "LayerDown", "<", {}, "The previous layer of the terrain material", false, true);
-    Chip& shown = AddChip(chips, "LayerShown", active.m_sName, {}, sTip, true);
+    const plTerrainLayerInfo active = m_pContext->GetLayerInfo(bErase ? uiBase : s.m_uiLayer);
+    plStringBuilder sLabel, sTip;
+    sLabel.SetFormat(bErase ? "Erase to {}" : "{}", active.m_sName);
+    sTip.SetFormat("{} {} (slot {}). Pick another layer in the panel, with 1 to 8, or hold Space for the ring", bErase ? "Erasing to" : "Painting", active.m_sName, active.m_uiIndex);
+    Chip& shown = AddChip(chips, "LayerShown", sLabel, {}, sTip, false, true);
     shown.m_bSwatch = true;
     shown.m_Swatch = active.m_Swatch;
-    AddChip(chips, "LayerUp", ">", {}, "The next layer of the terrain material", false);
-
-    // the layers already on the tiles, to pick from
-    plHybridArray<plUInt8, 8> layers;
-    plHybridArray<float, 8> shares;
-    m_pContext->GetLayerCoverage(layers, shares, s_uiCoverageChips);
-    for (plUInt32 i = 0; i < layers.GetCount(); ++i)
-    {
-      const plTerrainLayerInfo info = m_pContext->GetLayerInfo(layers[i]);
-      plStringBuilder sName, sLabel;
-      sName.SetFormat("Layer_{}", layers[i]);
-      sLabel.SetFormat("{}{} {} %", info.m_sName, layers[i] == uiBase ? " (base)" : "", plArgF(shares[i] * 100.0f, 0));
-      sTip.SetFormat("{} (layer {}) covers {} % of the tiles{}; click to paint it", info.m_sName, layers[i], plArgF(shares[i] * 100.0f, 1), layers[i] == uiBase ? ", the base layer unpainted ground shows" : "");
-      Chip& chip = AddChip(chips, sName, sLabel, {}, sTip, layers[i] == s.m_uiLayer, i == 0);
-      chip.m_bSwatch = true;
-      chip.m_Swatch = info.m_Swatch;
-    }
+    shown.m_sThumbnail = active.m_sTexture;
   }
   else if (s.m_Tab == plTerrainEditTab::Holes)
   {

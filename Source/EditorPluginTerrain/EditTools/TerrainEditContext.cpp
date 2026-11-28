@@ -1746,6 +1746,13 @@ void plTerrainEditContext::UpdateBrushVisuals()
       break;
   }
 
+  // Paint and Erase draw the brush in the colour of the layer a stroke would paint, lifted so it reads on the ground
+  if (op == plTerrainBrushOp::Paint || op == plTerrainBrushOp::Erase)
+  {
+    const plColorGammaUB swatch = GetLayerInfo(op == plTerrainBrushOp::Erase ? GetBaseLayer() : m_Settings.m_uiLayer).m_Swatch;
+    color = plColorGammaUB(static_cast<plUInt8>(plMath::Min(255, swatch.r + 60)), static_cast<plUInt8>(plMath::Min(255, swatch.g + 60)), static_cast<plUInt8>(plMath::Min(255, swatch.b + 60)));
+  }
+
   m_hBrush.SetColor(color);
   m_hBrushInner.SetColor(color * 0.6f);
 
@@ -1853,18 +1860,7 @@ void plTerrainEditContext::UpdateInfoText()
     }
     else if (m_Settings.m_Tab == plTerrainEditTab::Paint)
     {
-      const plTerrainLayerInfo layer = GetLayerInfo(m_Settings.m_uiLayer);
-      if (op == plTerrainBrushOp::Erase)
-        sInfo.AppendFormat(" \xC2\xB7 drag to erase back to {} \xC2\xB7 Ctrl paints {}", GetLayerInfo(GetBaseLayer()).m_sName, layer.m_sName);
-      else
-        sInfo.AppendFormat(" \xC2\xB7 drag to paint {} \xC2\xB7 Ctrl erases back to {}", layer.m_sName, GetLayerInfo(GetBaseLayer()).m_sName);
-      for (plUInt32 i = 0; i < m_CoverageLayers.GetCount(); ++i)
-      {
-        if (m_CoverageLayers[i] == m_Settings.m_uiLayer)
-          sInfo.AppendFormat(" \xC2\xB7 covers {} %", plArgF(m_CoverageShares[i] * 100.0f, 1));
-      }
-      if (!m_sUnderBrush.IsEmpty())
-        sInfo.AppendFormat(" \xC2\xB7 under the brush: {}", m_sUnderBrush);
+      // the layer panel shows the layers and their coverage, and the card at the cursor what is under the brush
     }
     else
     {

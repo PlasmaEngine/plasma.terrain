@@ -10,9 +10,9 @@ class plTerrainEditContext;
 struct plTerrainEditEvent;
 
 /// \brief The Terrain mode's strip in a viewport's top-left corner, drawn by the engine UI over the view: the tabs
-/// (Sculpt, Paint, Holes), the brushes of the tab with their keys, the layer to paint (with the layers already on the
-/// tiles), the import, export and new-terrain dialogs and Done; a row of sliders for the radius, strength and falloff;
-/// and the info line.
+/// (Sculpt, Paint, Holes, Tiles), the brushes of the tab with their keys, in the Paint tab the layer a stroke paints
+/// with its texture, the import, export and new-terrain dialogs and Done; a row of sliders for the radius, strength
+/// and falloff (in the Paint tab the layer panel has them, plTerrainLayerPanel); and the info line.
 ///
 /// One strip follows each view of the window while the mode is active. It polls the context every 100 ms.
 class plTerrainEditStrip
