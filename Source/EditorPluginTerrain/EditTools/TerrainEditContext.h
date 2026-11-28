@@ -5,6 +5,7 @@
 #include <EditorPluginTerrain/EditTools/TerrainLayerSource.h>
 #include <EditorPluginTerrain/EditTools/TerrainTileStore.h>
 #include <Foundation/Time/Time.h>
+#include <TerrainPlugin/Editing/TerrainBrushPreset.h>
 #include <TerrainPlugin/Editing/TerrainTileSet.h>
 
 class plGameObjectDocument;
@@ -42,17 +43,20 @@ struct plTerrainEditTab
 struct PL_EDITORPLUGINTERRAIN_DLL plTerrainEditSettings
 {
   plTerrainEditTab::Enum m_Tab = plTerrainEditTab::Sculpt;
-  plTerrainBrushOp::Enum m_SculptOp = plTerrainBrushOp::Raise; ///< Raise, Lower, Smooth, Flatten or Noise
+  plTerrainBrushOp::Enum m_SculptOp = plTerrainBrushOp::Raise; ///< Raise, Lower, Smooth, Flatten, Noise, Pattern or Erode
   plTerrainBrushOp::Enum m_PaintOp = plTerrainBrushOp::Paint;  ///< Paint or Erase
   plTerrainBrushOp::Enum m_HoleOp = plTerrainBrushOp::Hole;    ///< Hole or FillHole
   float m_fRadius = 8.0f;     ///< metres
   float m_fStrength = 0.5f;   ///< 0 to 1
   float m_fFalloff = 0.5f;    ///< 0 hard to 1 soft
   float m_fNoiseScale = 16.0f; ///< metres
+  plTerrainBrushPreset m_Brush; ///< the settings of the Noise, Pattern and Erode brushes and the paint pattern
+  plString m_sBrushAsset;       ///< the Terrain Brush asset the brush came from; empty for the built-in brushes
   plUInt8 m_uiLayer = 1;      ///< the layer Paint adds
   plUInt32 m_uiLockedLayers = 0; ///< bit N: Paint and Erase keep layer N's weight (layers 0 to 31)
   bool m_bShowLayer = false;  ///< the info line lists the picked layer's coverage
   bool m_bLayerPanelCollapsed = false; ///< the Paint tab's layer panel is a slim tab at the view's edge
+  bool m_bBrushPanelCollapsed = false; ///< the Sculpt tab's brushes panel likewise
 
   static constexpr float s_fMinRadius = 0.5f;
   static constexpr float s_fMaxRadius = 512.0f;
@@ -143,6 +147,56 @@ public:
 
   /// Collapses the layer panel to a tab at the view's edge, or brings it back. Remembered between sessions.
   void SetLayerPanelCollapsed(bool bCollapsed);
+
+  /// The side panel of the active tab (Layers in Paint, Brushes in Sculpt): collapsed to its tab or not, remembered
+  /// per panel.
+  bool IsSidePanelCollapsed() const { return m_Settings.m_Tab == plTerrainEditTab::Sculpt ? m_Settings.m_bBrushPanelCollapsed : m_Settings.m_bLayerPanelCollapsed; }
+  void SetSidePanelCollapsed(bool bCollapsed);
+
+  /// \name Brushes
+  ///
+  /// The Sculpt tab's Brushes panel lists the built-in brushes (Raise to Erode) and then the project's Terrain Brush
+  /// assets by name; keys 1 to 8 pick its first eight rows. Using an asset copies its settings into the mode's brush;
+  /// changing them afterwards changes only the mode until SaveBrushToAsset().
+  ///@{
+
+  struct BrushRow
+  {
+    plTerrainBrushOp::Enum m_Kind = plTerrainBrushOp::Raise;
+    plString m_sAsset;     ///< asset GUID; empty for a built-in brush
+    plString m_sName;
+    plString m_sThumbnail; ///< the asset's thumbnail file; empty for built-ins
+  };
+
+  void GetBrushRows(plDynamicArray<BrushRow>& out_rows) const;
+  plStatus UseBrush(const BrushRow& row);
+
+  /// The active row of GetBrushRows(): the asset in use, else the built-in brush of the sculpt op.
+  bool IsBrushRowActive(const BrushRow& row) const;
+
+  /// Saves the mode's brush as a new Terrain Brush asset in the project's "Terrain Brushes" folder.
+  plStatus SaveBrushAsNew(plString& out_sAsset);
+
+  /// Writes the mode's brush into the asset it came from.
+  plStatus SaveBrushToAsset();
+
+  /// The brush's own settings in the panel, by id: sliders (0 to 1, with their value text) and choices (cycled).
+  struct BrushSetting
+  {
+    const char* m_szId;
+    const char* m_szLabel;
+    bool m_bChoice = false;
+    const char* m_szTooltip;
+  };
+  static void GetBrushSettings(plTerrainBrushOp::Enum kind, plDynamicArray<BrushSetting>& out_settings);
+  float GetBrushSettingValue(plStringView sId) const;
+  plString GetBrushSettingText(plStringView sId) const;
+  void SetBrushSettingValue(plStringView sId, float fValue);
+  void CycleBrushChoice(plStringView sId);
+
+  /// The pattern the brush uses (built when its pattern settings change).
+  const plTerrainPattern& GetBrushPattern() const;
+  ///@}
 
   /// \name The quick-pick ring
   ///
@@ -322,6 +376,14 @@ private:
   plTime m_LastStrokeTime;
   plUInt32 m_uiLastStrokeDabs = 0;
   plDynamicArray<plTerrainDirtyRect> m_DabDirty;
+
+  // brushes
+  void BrushChanged();
+  mutable plTerrainPattern m_BrushPattern;
+  mutable plString m_sBrushPatternKey; ///< the pattern settings m_BrushPattern was built for
+  plUInt32 m_uiStrokeSeed = 1;
+  bool m_bStrokeInvert = false; ///< Pattern with Ctrl: the stroke cuts the pattern in
+  plVec2 m_vStrokeDirection = plVec2(1, 0);
 
   // ring
   bool m_bRingOpen = false;

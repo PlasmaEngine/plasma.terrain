@@ -245,6 +245,10 @@ void plTerrainEditStrip::ActivateChip(plStringView sChip)
     m_pContext->SetOp(plTerrainBrushOp::Flatten);
   else if (sChip == "Strip.Noise")
     m_pContext->SetOp(plTerrainBrushOp::Noise);
+  else if (sChip == "Strip.Pattern")
+    m_pContext->SetOp(plTerrainBrushOp::Pattern);
+  else if (sChip == "Strip.Erode")
+    m_pContext->SetOp(plTerrainBrushOp::Erode);
   else if (sChip == "Strip.PaintLayer")
     m_pContext->SetOp(plTerrainBrushOp::Paint);
   else if (sChip == "Strip.Erase")
@@ -389,6 +393,8 @@ void plTerrainEditStrip::Rebuild()
     AddChip(chips, "Smooth", "Smooth", "3", "Even out bumps (3); Shift while sculpting", s.m_SculptOp == plTerrainBrushOp::Smooth);
     AddChip(chips, "Flatten", "Flatten", "4", "Pull the ground to one height (4): where the stroke starts, or Ctrl+click to pick it", s.m_SculptOp == plTerrainBrushOp::Flatten);
     AddChip(chips, "Noise", "Noise", "5", "Add natural roughness (5), seamless across tiles", s.m_SculptOp == plTerrainBrushOp::Noise);
+    AddChip(chips, "Pattern", "Pattern", "6", "Raise the ground by a pattern (6); Ctrl cuts it in. Its settings are in the Brushes panel", s.m_SculptOp == plTerrainBrushOp::Pattern);
+    AddChip(chips, "Erode", "Erode", "7", "Weather the ground with water and sliding slopes (7). Its settings are in the Brushes panel", s.m_SculptOp == plTerrainBrushOp::Erode);
 
     if (s.m_SculptOp == plTerrainBrushOp::Flatten && m_pContext->HasFlattenTarget())
     {

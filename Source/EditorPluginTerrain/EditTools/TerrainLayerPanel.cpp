@@ -14,23 +14,6 @@
 
 namespace
 {
-  constexpr float s_fPanelWidth = 264.0f;
-  constexpr float s_fTabWidth = 30.0f;
-  constexpr float s_fTabThumbSize = 22.0f;
-  constexpr float s_fHeaderHeight = 30.0f;
-  constexpr float s_fRowsPadding = 6.0f;
-  constexpr float s_fRowHeight = 52.0f;
-  constexpr float s_fPanelRowGap = 2.0f;
-  constexpr float s_fRowPadding = 6.0f;
-  constexpr float s_fKeyColumn = 18.0f;
-  constexpr float s_fThumbSize = 40.0f;
-  constexpr float s_fLockSize = 24.0f;
-  constexpr float s_fColumnGap = 8.0f;
-  constexpr float s_fBaseGap = 4.0f;
-  constexpr float s_fPanelSliderRowHeight = 28.0f;
-  constexpr float s_fNoteHeight = 40.0f;
-  constexpr plUInt32 s_uiKeyRows = 8;
-
   constexpr float s_fCardWidth = 180.0f;
   constexpr float s_fCardLineHeight = 18.0f;
   constexpr float s_fCardOffset = 18.0f;
@@ -45,40 +28,6 @@ namespace
     pText->m_Color = color;
     pText->m_Overflow = plUiTextOverflow::Ellipsis;
     return pText;
-  }
-
-  /// A row's key, centred in the rows' key column.
-  void BuildRowKeyCap(plUiElement* pParent, plStringView sKey, float x, float y)
-  {
-    plTerrainEditUi::BuildKeyCap(pParent, sKey, x + (s_fKeyColumn - plTerrainEditUi::GetKeyCapWidth(sKey)) * 0.5f, y);
-  }
-
-  /// The layer's texture over its colour: the colour shows while the image loads, and for layers without one.
-  void BuildThumbnail(plUiElement* pParent, const plTerrainLayerInfo& info, float x, float y, float fSize, plBlackboard& ref_board, plStringView sBinding)
-  {
-    using namespace plEditorUi;
-
-    plUiPanel* pSwatch = Panel(pParent);
-    Place(pSwatch, x, y, fSize, fSize);
-    pSwatch->m_Color = info.m_Swatch;
-    pSwatch->m_vCornerRadius = plVec4(4);
-    pSwatch->m_fBorderWidth = 1.0f;
-    pSwatch->m_BorderColor = Line();
-    pSwatch->m_bContentEdge = true;
-
-    const plString sThumbnail = info.m_sTexture.IsEmpty() ? plString() : plEditorUiThumbnailCache::Get(info.m_sTexture);
-    if (sThumbnail.IsEmpty())
-      return;
-
-    ref_board.SetEntryValue(sBinding, sThumbnail);
-
-    plUiBoundImage* pImage = PL_DEFAULT_NEW(plUiBoundImage);
-    pImage->m_BrushMode = plUiBrushMode::Image;
-    pImage->m_sTextureBinding = sBinding;
-    pImage->m_Color = plColorGammaUB(255, 255, 255, 255);
-    pImage->m_vCornerRadius = plVec4(4);
-    pSwatch->m_Children.PushBack(pImage);
-    Place(pImage, 0.0f, 0.0f, fSize, fSize);
   }
 
   class plEditorUiTerrainLayerContent : public plEditorUiContent
@@ -115,6 +64,30 @@ namespace
     return plTerrainEditUi::FormatPercent(fShare);
   }
 
+  /// The colour a built-in brush's row shows, as the brush ring is drawn in the views.
+  plColorGammaUB BrushSwatch(plTerrainBrushOp::Enum kind)
+  {
+    switch (kind)
+    {
+      case plTerrainBrushOp::Raise:
+        return plColorGammaUB(96, 170, 96);
+      case plTerrainBrushOp::Lower:
+        return plColorGammaUB(214, 140, 72);
+      case plTerrainBrushOp::Smooth:
+        return plColorGammaUB(80, 176, 196);
+      case plTerrainBrushOp::Flatten:
+        return plColorGammaUB(206, 186, 84);
+      case plTerrainBrushOp::Noise:
+        return plColorGammaUB(150, 150, 170);
+      case plTerrainBrushOp::Pattern:
+        return plColorGammaUB(130, 160, 210);
+      case plTerrainBrushOp::Erode:
+        return plColorGammaUB(170, 128, 90);
+      default:
+        return plColorGammaUB(128, 128, 128);
+    }
+  }
+
   bool ParseIndex(plStringView sElement, plStringView sPrefix, plUInt8& out_uiIndex)
   {
     if (!sElement.StartsWith(sPrefix))
@@ -133,10 +106,11 @@ namespace
 
 float plTerrainLayerPanel::GetWidth(const plTerrainEditContext& context)
 {
-  if (!context.IsEditing() || context.GetSettings().m_Tab != plTerrainEditTab::Paint)
+  const plTerrainEditTab::Enum tab = context.GetSettings().m_Tab;
+  if (!context.IsEditing() || (tab != plTerrainEditTab::Paint && tab != plTerrainEditTab::Sculpt))
     return 0.0f;
 
-  return context.GetSettings().m_bLayerPanelCollapsed ? s_fTabWidth : s_fPanelWidth;
+  return context.IsSidePanelCollapsed() ? plTerrainSidePanel::TabWidth : plTerrainSidePanel::PanelWidth;
 }
 
 plTerrainLayerPanel::plTerrainLayerPanel(plEngineViewWidget* pView, plTerrainEditContext* pContext)
@@ -199,7 +173,10 @@ bool plTerrainLayerPanel::FollowPanel()
       { Activate(sElement); });
   };
   pContent->m_OnUpdate = [this]()
-  { ReadSliders(m_pContent, m_PanelSliders); };
+  {
+    ReadSliders(m_pContent, m_PanelSliders);
+    ReadBrushSettings();
+  };
   m_pContent = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pContent, plFoundation::GetDefaultAllocator()));
 
   plEditorUiTerrainLayerContent* pCard = PL_DEFAULT_NEW(plEditorUiTerrainLayerContent, "Terrain.UnderBrush");
@@ -245,11 +222,42 @@ void plTerrainLayerPanel::Activate(plStringView sElement)
   plUInt8 uiLayer = 0;
   if (sElement == "Layers.Collapse")
   {
-    m_pContext->SetLayerPanelCollapsed(true);
+    m_pContext->SetSidePanelCollapsed(true);
   }
   else if (sElement == "Layers.Expand")
   {
-    m_pContext->SetLayerPanelCollapsed(false);
+    m_pContext->SetSidePanelCollapsed(false);
+  }
+  else if (sElement.StartsWith("Layers.Brush_"))
+  {
+    plHybridArray<plTerrainEditContext::BrushRow, 16> rows;
+    m_pContext->GetBrushRows(rows);
+    plUInt8 uiRow = 0;
+    if (ParseIndex(sElement, "Layers.Brush_", uiRow) && uiRow < rows.GetCount())
+    {
+      const plStatus used = m_pContext->UseBrush(rows[uiRow]);
+      if (used.Failed())
+        plLog::Warning("Terrain: {}", used.m_sMessage);
+    }
+  }
+  else if (sElement == "Layers.NewBrush")
+  {
+    plString sAsset;
+    const plStatus saved = m_pContext->SaveBrushAsNew(sAsset);
+    if (saved.Failed())
+      plLog::Warning("Terrain: the brush was not saved: {}", saved.m_sMessage);
+  }
+  else if (sElement == "Layers.SaveBrush")
+  {
+    const plStatus saved = m_pContext->SaveBrushToAsset();
+    if (saved.Failed())
+      plLog::Warning("Terrain: the brush was not saved: {}", saved.m_sMessage);
+  }
+  else if (sElement.StartsWith("Layers.Choice_"))
+  {
+    plStringView sId = sElement;
+    sId.Shrink(14, 0);
+    m_pContext->CycleBrushChoice(sId);
   }
   else if (ParseIndex(sElement, "Layers.RingPick_", uiLayer))
   {
@@ -281,7 +289,10 @@ void plTerrainLayerPanel::TerrainEditEventHandler(const plTerrainEditEvent& e)
   if (ComputeLayout() != m_sLayout)
     Rebuild();
   else
+  {
     WriteSliders(m_pContent, m_PanelSliders);
+    WriteBrushSettings();
+  }
 
   RebuildCard();
   RebuildRing();
@@ -382,7 +393,23 @@ plString plTerrainLayerPanel::ComputeLayout() const
   const plTerrainEditSettings& s = m_pContext->GetSettings();
 
   plStringBuilder sLayout;
-  sLayout.SetFormat("{}|{}|{}|{}|{}|{}|{}|", m_pContext->IsEditing(), (int)s.m_Tab, (int)s.m_PaintOp, s.m_uiLayer, s.m_uiLockedLayers, m_pContext->GetBaseLayer(), s.m_bLayerPanelCollapsed);
+  sLayout.SetFormat("{}|{}|{}|{}|{}|{}|{}|{}|{}|", m_pContext->IsEditing(), (int)s.m_Tab, (int)s.m_PaintOp, (int)s.m_SculptOp, s.m_uiLayer, s.m_uiLockedLayers, m_pContext->GetBaseLayer(), m_pContext->IsSidePanelCollapsed(), s.m_sBrushAsset);
+
+  plHybridArray<plTerrainEditContext::BrushSetting, 8> settings;
+  plTerrainEditContext::GetBrushSettings(s.GetOp(), settings);
+  for (const plTerrainEditContext::BrushSetting& setting : settings)
+  {
+    if (setting.m_bChoice)
+      sLayout.AppendFormat("{}={};", setting.m_szId, m_pContext->GetBrushSettingText(setting.m_szId));
+  }
+
+  if (s.m_Tab == plTerrainEditTab::Sculpt)
+  {
+    plHybridArray<plTerrainEditContext::BrushRow, 16> rows;
+    m_pContext->GetBrushRows(rows);
+    for (const plTerrainEditContext::BrushRow& row : rows)
+      sLayout.AppendFormat("{}:{};", row.m_sAsset, row.m_sName);
+  }
 
   if (m_pView != nullptr)
     sLayout.AppendFormat("{}|", plMath::RoundToInt(m_pView->GetViewportSize().y));
@@ -399,10 +426,147 @@ plString plTerrainLayerPanel::ComputeLayout() const
   return sLayout;
 }
 
+void plTerrainLayerPanel::FillDesc(plTerrainSidePanelDesc& out_desc, plTerrainSidePanelRow& out_active) const
+{
+  const plTerrainEditSettings& s = m_pContext->GetSettings();
+
+  if (s.m_Tab == plTerrainEditTab::Sculpt)
+  {
+    // the Brushes panel: the built-in brushes, then the project's Terrain Brush assets
+    plHybridArray<plTerrainEditContext::BrushRow, 16> rows;
+    m_pContext->GetBrushRows(rows);
+
+    out_desc.m_sTitle = "Brushes";
+    out_desc.m_sCollapseElement = "Layers.Collapse";
+    out_desc.m_sMoreNoun = "brushes";
+    plStringBuilder sCount;
+    sCount.SetFormat(rows.GetCount() == 1 ? "{} brush" : "{} brushes", rows.GetCount());
+    out_desc.m_sCount = sCount;
+
+    for (plUInt32 i = 0; i < rows.GetCount(); ++i)
+    {
+      const plTerrainEditContext::BrushRow& brush = rows[i];
+      plTerrainSidePanelRow& row = out_desc.m_Rows.ExpandAndGetRef();
+      plStringBuilder sElement, sTip;
+      sElement.SetFormat("Layers.Brush_{}", i);
+      row.m_sElement = sElement;
+      row.m_sName = brush.m_sName;
+      row.m_sDetail = brush.m_sAsset.IsEmpty() ? "Built in" : "Terrain Brush asset";
+      row.m_sThumbnailFile = brush.m_sThumbnail;
+      row.m_Swatch = BrushSwatch(brush.m_Kind);
+      row.m_uiKey = i < 8 ? i + 1 : 0;
+      row.m_bActive = m_pContext->IsBrushRowActive(brush);
+      if (row.m_uiKey > 0)
+        sTip.SetFormat("Sculpt with {} (key {})", brush.m_sName, row.m_uiKey);
+      else
+        sTip.SetFormat("Sculpt with {}", brush.m_sName);
+      row.m_sTooltip = sTip;
+      if (row.m_bActive)
+        out_active = row;
+    }
+
+    plTerrainSidePanelSetting& add = out_desc.m_Actions.ExpandAndGetRef();
+    add.m_sLabel = "+ New brush";
+    add.m_sElement = "Layers.NewBrush";
+    add.m_sTooltip = "Save the brush as it is now as a new Terrain Brush asset";
+    if (!s.m_sBrushAsset.IsEmpty())
+    {
+      plTerrainSidePanelSetting& save = out_desc.m_Actions.ExpandAndGetRef();
+      save.m_sLabel = "Save to asset";
+      save.m_sElement = "Layers.SaveBrush";
+      save.m_sTooltip = "Write the brush's settings into its Terrain Brush asset";
+    }
+
+    out_desc.m_sNote = "Click a brush or press 1 to 8. Hold Space for the ring. Changes stay in the mode until Save to asset.";
+  }
+  else
+  {
+    // the Layers panel
+    plHybridArray<plUInt8, 32> layers;
+    m_pContext->GetPanelLayers(layers);
+    const plUInt8 uiBase = m_pContext->GetBaseLayer();
+
+    out_desc.m_sTitle = "Layers";
+    out_desc.m_sCollapseElement = "Layers.Collapse";
+    out_desc.m_sMoreNoun = "layers";
+    plStringBuilder sCount;
+    sCount.SetFormat(layers.GetCount() + 1 == 1 ? "{} layer" : "{} layers", layers.GetCount() + 1);
+    out_desc.m_sCount = sCount;
+
+    auto layerRow = [&](plUInt8 uiLayer, plUInt32 uiKey, bool bBase) -> plTerrainSidePanelRow
+    {
+      const plTerrainLayerInfo info = m_pContext->GetLayerInfo(uiLayer);
+      const float fShare = m_pContext->GetLayerShare(uiLayer);
+
+      plTerrainSidePanelRow row;
+      plStringBuilder s1, s2;
+      row.m_sName = info.m_sName;
+      row.m_sThumbnailFile = info.m_sTexture;
+      row.m_Swatch = info.m_Swatch;
+      row.m_uiKey = uiKey;
+      row.m_fBar = fShare;
+      if (bBase)
+      {
+        s1.SetFormat("Base \xC2\xB7 unpainted ground \xC2\xB7 {}", FormatShare(fShare));
+        row.m_sDetail = s1;
+        return row;
+      }
+
+      row.m_bActive = uiLayer == s.m_uiLayer && s.m_PaintOp == plTerrainBrushOp::Paint;
+      s1.SetFormat("Slot {} \xC2\xB7 {}", uiLayer, FormatShare(fShare));
+      row.m_sDetail = s1;
+      s1.SetFormat("Layers.Row_{}", uiLayer);
+      row.m_sElement = s1;
+      if (uiKey > 0)
+        s2.SetFormat("Paint {} (slot {}, key {})", info.m_sName, uiLayer, uiKey);
+      else
+        s2.SetFormat("Paint {} (slot {})", info.m_sName, uiLayer);
+      row.m_sTooltip = s2;
+
+      row.m_bLocked = m_pContext->IsLayerLocked(uiLayer);
+      s1.SetFormat("Layers.Lock_{}", uiLayer);
+      row.m_sLockElement = s1;
+      s2.SetFormat(row.m_bLocked ? "{} is locked: painting other layers keeps its weight. Click to unlock" : "Lock {}: painting other layers keeps its weight", info.m_sName);
+      row.m_sLockTooltip = s2;
+      return row;
+    };
+
+    for (plUInt32 i = 0; i < layers.GetCount(); ++i)
+      out_desc.m_Rows.PushBack(layerRow(layers[i], i < 8 ? i + 1 : 0, false));
+    out_desc.m_FooterRows.PushBack(layerRow(uiBase, 0, true));
+
+    out_active = layerRow(s.m_PaintOp == plTerrainBrushOp::Erase ? uiBase : s.m_uiLayer, 0, false);
+    out_desc.m_sNote = "Click a row or press 1 to 8 to paint with it. A locked layer keeps its weight while you paint others.";
+  }
+
+  // the brush's own settings
+  plHybridArray<plTerrainEditContext::BrushSetting, 8> settings;
+  plTerrainEditContext::GetBrushSettings(s.GetOp(), settings);
+  for (const plTerrainEditContext::BrushSetting& setting : settings)
+  {
+    plTerrainSidePanelSetting& row = out_desc.m_Settings.ExpandAndGetRef();
+    row.m_sLabel = setting.m_szLabel;
+    row.m_sTooltip = setting.m_szTooltip;
+    row.m_bChoice = setting.m_bChoice;
+    plStringBuilder sElement;
+    if (setting.m_bChoice)
+    {
+      sElement.SetFormat("Layers.Choice_{}", setting.m_szId);
+      row.m_sValueText = m_pContext->GetBrushSettingText(setting.m_szId);
+    }
+    else
+    {
+      sElement.SetFormat("Layers.Set_{}", setting.m_szId);
+      plStringBuilder sText;
+      sText.SetFormat("Layers.SetText_{}", setting.m_szId);
+      row.m_sValueText = sText;
+    }
+    row.m_sElement = sElement;
+  }
+}
+
 void plTerrainLayerPanel::Rebuild()
 {
-  using namespace plEditorUi;
-
   if (m_pContent == nullptr || !m_pContent->IsReady())
     return;
 
@@ -418,291 +582,77 @@ void plTerrainLayerPanel::Rebuild()
 
   auto& board = m_pContent->GetSurface()->GetBlackboard();
   const plTerrainEditSettings& s = m_pContext->GetSettings();
-  const plUInt8 uiBase = m_pContext->GetBaseLayer();
 
-  if (s.m_bLayerPanelCollapsed)
+  plTerrainSidePanelDesc desc;
+  plTerrainSidePanelRow active;
+  FillDesc(desc, active);
+
+  plUiPanel* pRoot = nullptr;
+  if (m_pContext->IsSidePanelCollapsed())
   {
-    BuildTab(vView);
-    return;
-  }
-
-  plHybridArray<plUInt8, 32> layers;
-  m_pContext->GetPanelLayers(layers);
-
-  // as many rows as fit above the brush sliders; the base row always shows
-  const float fBrushHeight = 1.0f + s_fHeaderHeight + 3 * s_fPanelSliderRowHeight + s_fNoteHeight;
-  const float fRowsSpace = vView.y - s_fHeaderHeight - 2.0f * s_fRowsPadding - fBrushHeight - s_fBaseGap - s_fRowHeight;
-  const plUInt32 uiFit = static_cast<plUInt32>(plMath::Max(0.0f, (fRowsSpace + s_fPanelRowGap) / (s_fRowHeight + s_fPanelRowGap)));
-  const plUInt32 uiShown = plMath::Min(uiFit, layers.GetCount());
-
-  plUiPanel* pRoot = Panel();
-  pRoot->m_Color = Background();
-  pRoot->m_fBorderWidth = 1.0f;
-  pRoot->m_BorderColor = Line();
-
-  // header: "Layers" and the count
-  {
-    Label(pRoot, "Layers", 12.0f, 0.0f, 120.0f, s_fHeaderHeight, Muted(), FontSize - 1);
-
-    plStringBuilder sCount;
-    sCount.SetFormat(layers.GetCount() + 1 == 1 ? "{} layer" : "{} layers", layers.GetCount() + 1);
-    plUiText* pCount = Label(pRoot, sCount, fWidth - 40.0f - 120.0f, 0.0f, 120.0f, s_fHeaderHeight, Dim(), FontSize - 2);
-    pCount->m_HAlign = plUiTextHAlign::Right;
-
-    // » collapses the panel to a tab at the view's edge
-    plUiButton* pCollapse = Button(pRoot, "\xC2\xBB", "Layers.Collapse");
-    Place(pCollapse, fWidth - 8.0f - 24.0f, (s_fHeaderHeight - 22.0f) * 0.5f, 24.0f, 22.0f);
-    pCollapse->m_hStyle = GetGhostStyle();
-    pCollapse->m_Color = plColorGammaUB(0, 0, 0, 0);
-    pCollapse->m_HoverColor = Raised();
-    pCollapse->m_PressedColor = Raised();
-    pCollapse->m_vCornerRadius = plVec4(4);
-    SetToolTip(board, "Layers.Collapse", "Collapse to a tab (remembered)");
-
-    plUiPanel* pLine = Panel(pRoot);
-    Place(pLine, 0.0f, s_fHeaderHeight - 1.0f, fWidth, 1.0f);
-    pLine->m_Color = Line();
-  }
-
-  const float fRowWidth = fWidth - 2.0f * s_fRowsPadding;
-  const float fNameX = s_fRowPadding + s_fKeyColumn + s_fColumnGap + s_fThumbSize + s_fColumnGap;
-
-  auto buildRow = [&](plUInt8 uiLayer, plUInt32 uiKey, float y, bool bBase)
-  {
-    const plTerrainLayerInfo info = m_pContext->GetLayerInfo(uiLayer);
-    const bool bActive = !bBase && uiLayer == s.m_uiLayer && s.m_PaintOp == plTerrainBrushOp::Paint;
-    const bool bLocked = !bBase && m_pContext->IsLayerLocked(uiLayer);
-    const float fShare = m_pContext->GetLayerShare(uiLayer);
-
-    plStringBuilder sRow, sLock, sThumb, sTip;
-    sRow.SetFormat("Layers.Row_{}", uiLayer);
-    sLock.SetFormat("Layers.Lock_{}", uiLayer);
-    sThumb.SetFormat("Layers.Thumb_{}", uiLayer);
-
-    // the base row is not a button: it is painted with Erase (Ctrl)
-    plUiElement* pRow = nullptr;
-    if (bBase)
-    {
-      plUiPanel* pPanel = Panel(pRoot);
-      pPanel->m_Color = plColorGammaUB(0, 0, 0, 0);
-      pRow = pPanel;
-    }
+    plStringBuilder sTip;
+    if (s.m_Tab == plTerrainEditTab::Sculpt)
+      sTip.SetFormat("Sculpting with {}. Show the brushes panel (remembered)", active.m_sName);
     else
-    {
-      plUiButton* pButton = Button(pRoot, {}, sRow);
-      pButton->ClearChildren();
-      pButton->m_Color = bActive ? Selection() : plColorGammaUB(0, 0, 0, 0);
-      pButton->m_HoverColor = bActive ? Selection() : Raised();
-      pButton->m_PressedColor = pButton->m_HoverColor;
-      pButton->m_vCornerRadius = plVec4(5);
-      pButton->m_hStyle = GetGhostStyle();
-      if (bActive)
-      {
-        pButton->m_fBorderWidth = 1.0f;
-        pButton->m_BorderColor = Accent();
-      }
-      pRow = pButton;
-
-      if (uiKey > 0)
-        sTip.SetFormat("Paint {} (slot {}, key {})", info.m_sName, uiLayer, uiKey);
-      else
-        sTip.SetFormat("Paint {} (slot {})", info.m_sName, uiLayer);
-      SetToolTip(board, sRow, sTip);
-    }
-    Place(pRow, s_fRowsPadding, y, fRowWidth, s_fRowHeight);
-
-    if (uiKey > 0)
-    {
-      plStringBuilder sKey;
-      sKey.SetFormat("{}", uiKey);
-      BuildRowKeyCap(pRow, sKey, s_fRowPadding, (s_fRowHeight - plTerrainEditUi::KeyHeight) * 0.5f);
-    }
-
-    BuildThumbnail(pRow, info, s_fRowPadding + s_fKeyColumn + s_fColumnGap, (s_fRowHeight - s_fThumbSize) * 0.5f, s_fThumbSize, board, sThumb);
-
-    const float fNameWidth = fRowWidth - fNameX - s_fColumnGap - s_fLockSize - s_fRowPadding;
-    plUiText* pName = Label(pRow, info.m_sName, fNameX, 7.0f, fNameWidth, 18.0f, bActive ? Foreground() : plColorGammaUB(Foreground().r, Foreground().g, Foreground().b, 220), FontSize);
-    pName->m_hFont = GetStrongFont();
-
-    plStringBuilder sDetail;
-    if (bBase)
-      sDetail.SetFormat("Base \xC2\xB7 unpainted ground \xC2\xB7 {}", FormatShare(fShare));
-    else
-      sDetail.SetFormat("Slot {} \xC2\xB7 {}", uiLayer, FormatShare(fShare));
-    Label(pRow, sDetail, fNameX, 25.0f, fNameWidth + (bBase ? s_fLockSize + s_fColumnGap : 0.0f), 14.0f, Muted(), FontSize - 2);
-
-    // coverage bar
-    plUiPanel* pTrack = Panel(pRow);
-    Place(pTrack, fNameX, 42.0f, fNameWidth, 3.0f);
-    pTrack->m_Color = Raised();
-    pTrack->m_vCornerRadius = plVec4(1.5f);
-    if (fShare > 0.0f)
-    {
-      plUiPanel* pFill = Panel(pTrack);
-      Place(pFill, 0.0f, 0.0f, plMath::Max(2.0f, fNameWidth * plMath::Min(fShare, 1.0f)), 3.0f);
-      pFill->m_Color = Accent();
-      pFill->m_vCornerRadius = plVec4(1.5f);
-    }
-
-    if (!bBase)
-    {
-      // a sibling over the row's right end, so the lock is its own button
-      plUiButton* pLock = IconButton(pRoot, bLocked ? Icon::Locked : Icon::Unlocked, sLock);
-      Place(pLock, s_fRowsPadding + fRowWidth - s_fRowPadding - s_fLockSize, y + (s_fRowHeight - s_fLockSize) * 0.5f, s_fLockSize, s_fLockSize);
-      for (plUiElement* pChild : pLock->m_Children)
-      {
-        if (plUiVisualElement* pVisual = plDynamicCast<plUiVisualElement*>(pChild))
-          pVisual->m_Color = bLocked ? Accent() : Dim();
-      }
-
-      sTip.SetFormat(bLocked ? "{} is locked: painting other layers keeps its weight. Click to unlock" : "Lock {}: painting other layers keeps its weight", info.m_sName);
-      SetToolTip(board, sLock, sTip);
-    }
-  };
-
-  float y = s_fHeaderHeight + s_fRowsPadding;
-  for (plUInt32 i = 0; i < uiShown; ++i)
+      sTip.SetFormat("{} {}. Show the layer panel (remembered)", s.m_PaintOp == plTerrainBrushOp::Erase ? "Erasing to" : "Painting", active.m_sName);
+    pRoot = plTerrainSidePanel::BuildTab("Layers.Expand", desc.m_sTitle, sTip, active, vView, board);
+  }
+  else
   {
-    buildRow(layers[i], i < s_uiKeyRows ? i + 1 : 0, y, false);
-    y += s_fRowHeight + s_fPanelRowGap;
+    m_ShownSettings.Clear();
+    pRoot = plTerrainSidePanel::Build(desc, vView, board);
   }
 
-  if (uiShown < layers.GetCount())
-  {
-    plStringBuilder sMore;
-    sMore.SetFormat("{} more layers do not fit", layers.GetCount() - uiShown);
-    Label(pRoot, sMore, s_fRowsPadding + s_fRowPadding, y, fRowWidth, 16.0f, Dim(), FontSize - 2);
-    y += 16.0f;
-  }
-
-  // the base layer last, under a line
-  {
-    plUiPanel* pLine = Panel(pRoot);
-    Place(pLine, s_fRowsPadding, y + s_fBaseGap * 0.5f, fRowWidth, 1.0f);
-    pLine->m_Color = Line();
-    y += s_fBaseGap;
-    buildRow(uiBase, 0, y, true);
-    y += s_fRowHeight + s_fRowsPadding;
-  }
-
-  // the brush
-  {
-    plUiPanel* pLine = Panel(pRoot);
-    Place(pLine, 0.0f, y, fWidth, 1.0f);
-    pLine->m_Color = Line();
-    y += 1.0f;
-
-    Label(pRoot, "Brush", 12.0f, y, 120.0f, s_fHeaderHeight, Muted(), FontSize - 1);
-    y += s_fHeaderHeight;
-
-    struct SliderDesc
-    {
-      const char* m_szLabel;
-      const char* m_szValue;
-      const char* m_szText;
-      const char* m_szTooltip;
-    };
-
-    const SliderDesc sliders[] = {
-      {"Radius", "Layers.RadiusSlider", "Layers.RadiusText", "The brush radius in metres ([ and ], Ctrl+wheel)"},
-      {"Strength", "Layers.StrengthSlider", "Layers.StrengthText", "How much one dab paints (Shift+[ and Shift+], Shift+wheel)"},
-      {"Softness", "Layers.SoftnessSlider", "Layers.SoftnessText", "0 % paints the whole circle fully; 100 % fades from the centre to the edge"},
-    };
-
-    constexpr float fLabelWidth = 64.0f;
-    constexpr float fValueWidth = 44.0f;
-    const float fSliderWidth = fWidth - 24.0f - fLabelWidth - fValueWidth - 16.0f;
-
-    for (const SliderDesc& desc : sliders)
-    {
-      Label(pRoot, desc.m_szLabel, 12.0f, y, fLabelWidth, s_fPanelSliderRowHeight, Muted(), FontSize - 1);
-
-      plUiSlider* pSlider = PL_DEFAULT_NEW(plUiSlider);
-      pRoot->m_Children.PushBack(pSlider);
-      pSlider->m_sName = desc.m_szValue;
-      Place(pSlider, 12.0f + fLabelWidth + 8.0f, y + s_fPanelSliderRowHeight * 0.5f - 4.0f, fSliderWidth, 8.0f);
-      pSlider->m_fMin = 0.0f;
-      pSlider->m_fMax = 1.0f;
-      pSlider->m_sValueBinding = desc.m_szValue;
-      pSlider->m_Color = Raised();
-      pSlider->m_FillColor = Accent();
-      pSlider->m_HandleColor = Foreground();
-      pSlider->m_vCornerRadius = plVec4(4);
-      SetToolTip(board, desc.m_szValue, desc.m_szTooltip);
-
-      plUiText* pValue = Text(pRoot, "", desc.m_szText);
-      Place(pValue, fWidth - 12.0f - fValueWidth, y, fValueWidth, s_fPanelSliderRowHeight);
-      pValue->m_hFont = GetCodeFont();
-      pValue->m_uiFontSize = FontSize - 2;
-      pValue->m_Color = Foreground();
-      pValue->m_HAlign = plUiTextHAlign::Right;
-
-      y += s_fPanelSliderRowHeight;
-    }
-
-    plUiText* pNote = Label(pRoot, "Click a row or press 1 to 8 to paint with it. A locked layer keeps its weight while you paint others.", 12.0f, y + 4.0f, fWidth - 24.0f, s_fNoteHeight - 8.0f, Dim(), FontSize - 2);
-    pNote->m_bWrap = true;
-    pNote->m_Overflow = plUiTextOverflow::Clip;
-  }
-
-  m_pContent->SetDocument(Finish(pRoot));
+  m_pContent->SetDocument(plEditorUi::Finish(pRoot));
   WriteSliders(m_pContent, m_PanelSliders);
+  WriteBrushSettings();
 
   const plRectFloat rect(vView.x - fWidth, 0.0f, fWidth, vView.y);
   const plRectFloat cover(0.0f, 0.0f, fWidth, vView.y);
   m_pPanel->SetOverlayChild(*m_pContent, rect, plArrayPtr<const plRectFloat>(&cover, 1));
 }
 
-void plTerrainLayerPanel::BuildTab(const plVec2& vView)
+void plTerrainLayerPanel::WriteBrushSettings()
 {
-  using namespace plEditorUi;
+  if (m_pContent == nullptr || !m_pContent->IsReady())
+    return;
 
   auto& board = m_pContent->GetSurface()->GetBlackboard();
-  const plTerrainEditSettings& s = m_pContext->GetSettings();
-  const bool bErase = s.m_PaintOp == plTerrainBrushOp::Erase;
-  const plTerrainLayerInfo active = m_pContext->GetLayerInfo(bErase ? m_pContext->GetBaseLayer() : s.m_uiLayer);
+  plHybridArray<plTerrainEditContext::BrushSetting, 8> settings;
+  plTerrainEditContext::GetBrushSettings(m_pContext->GetSettings().GetOp(), settings);
 
-  plUiPanel* pRoot = Panel();
-  pRoot->m_Color = Background();
-  pRoot->m_fBorderWidth = 1.0f;
-  pRoot->m_BorderColor = Line();
+  plStringBuilder sEntry;
+  for (const plTerrainEditContext::BrushSetting& setting : settings)
+  {
+    if (setting.m_bChoice)
+      continue;
 
-  // the whole tab brings the panel back
-  plUiButton* pTab = Button(pRoot, {}, "Layers.Expand");
-  pTab->ClearChildren();
-  Place(pTab, 0.0f, 0.0f, s_fTabWidth, vView.y);
-  pTab->m_hStyle = GetGhostStyle();
-  pTab->m_Color = plColorGammaUB(0, 0, 0, 0);
-  pTab->m_HoverColor = Raised();
-  pTab->m_PressedColor = Raised();
+    const float fValue = m_pContext->GetBrushSettingValue(setting.m_szId);
+    m_ShownSettings[setting.m_szId] = fValue;
+    sEntry.SetFormat("Layers.Set_{}", setting.m_szId);
+    board.SetEntryValue(sEntry, fValue);
+    sEntry.SetFormat("Layers.SetText_{}", setting.m_szId);
+    board.SetEntryValue(sEntry, m_pContext->GetBrushSettingText(setting.m_szId));
+  }
+}
 
-  plStringBuilder sTip;
-  sTip.SetFormat("{} {}. Show the layer panel (remembered)", bErase ? "Erasing to" : "Painting", active.m_sName);
-  SetToolTip(board, "Layers.Expand", sTip);
+void plTerrainLayerPanel::ReadBrushSettings()
+{
+  if (m_pContent == nullptr || !m_pContent->IsReady() || !m_pContext->IsEditing())
+    return;
 
-  plUiText* pExpand = Label(pTab, "\xC2\xAB", 3.0f, 6.0f, 24.0f, 22.0f, Muted(), FontSize + 1);
-  pExpand->m_HAlign = plUiTextHAlign::Center;
-  pExpand->m_Overflow = plUiTextOverflow::Overflow;
-
-  // the active layer's texture, outlined in the accent
-  const float fThumbX = (s_fTabWidth - s_fTabThumbSize) * 0.5f;
-  plUiPanel* pFrame = Panel(pTab);
-  Place(pFrame, fThumbX - 1.0f, 35.0f, s_fTabThumbSize + 2.0f, s_fTabThumbSize + 2.0f);
-  pFrame->m_Color = Accent();
-  pFrame->m_vCornerRadius = plVec4(5);
-  BuildThumbnail(pFrame, active, 1.0f, 1.0f, s_fTabThumbSize, board, "Layers.TabThumb");
-
-  // "Layers", reading upwards
-  constexpr float fLabelWidth = 60.0f;
-  plUiText* pLabel = Label(pTab, "Layers", (s_fTabWidth - fLabelWidth) * 0.5f, 35.0f + s_fTabThumbSize + 14.0f + fLabelWidth * 0.5f - 8.0f, fLabelWidth, 16.0f, Muted(), FontSize - 2);
-  pLabel->m_HAlign = plUiTextHAlign::Center;
-  pLabel->m_vTransformRotation.z = -90.0f;
-
-  m_pContent->SetDocument(Finish(pRoot));
-
-  const plRectFloat rect(vView.x - s_fTabWidth, 0.0f, s_fTabWidth, vView.y);
-  const plRectFloat cover(0.0f, 0.0f, s_fTabWidth, vView.y);
-  m_pPanel->SetOverlayChild(*m_pContent, rect, plArrayPtr<const plRectFloat>(&cover, 1));
+  auto& board = m_pContent->GetSurface()->GetBlackboard();
+  plStringBuilder sEntry;
+  for (auto it = m_ShownSettings.GetIterator(); it.IsValid(); ++it)
+  {
+    sEntry.SetFormat("Layers.Set_{}", it.Key());
+    const float fValue = board.GetEntryValue(plTempHashedString(sEntry.GetView()), it.Value()).ConvertTo<float>();
+    if (fValue != it.Value())
+    {
+      it.Value() = fValue;
+      m_pContext->SetBrushSettingValue(it.Key(), fValue);
+    }
+  }
 }
 
 void plTerrainLayerPanel::RebuildCard()

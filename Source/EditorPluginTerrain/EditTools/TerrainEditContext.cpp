@@ -10,6 +10,8 @@
 #include <EditorPluginTerrain/EditTools/TerrainEditContext.h>
 #include <EditorUi/Widgets.h>
 #include <Foundation/IO/MemoryStream.h>
+#include <Foundation/Serialization/ReflectionSerializer.h>
+#include <Foundation/IO/OpenDdlWriter.h>
 #include <Foundation/Math/ColorScheme.h>
 #include <Foundation/Time/Stopwatch.h>
 #include <Foundation/Utilities/ConversionUtils.h>
@@ -101,6 +103,12 @@ namespace
     return op == plTerrainBrushOp::Paint || op == plTerrainBrushOp::Erase || op == plTerrainBrushOp::Hole || op == plTerrainBrushOp::FillHole;
   }
 
+  /// Ops that paint layers in this stroke: the layer ops, and Erode with a deposit layer.
+  bool PaintsLayers(plTerrainBrushOp::Enum op, const plTerrainEditSettings& settings)
+  {
+    return IsLayerOp(op) || (op == plTerrainBrushOp::Erode && settings.m_Brush.m_iDepositLayer >= 0);
+  }
+
   /// The object's global transform from its and its parents' local transform properties, so objects of any layer of
   /// the scene can be placed, whichever layer is active.
   plTransform ComputeTargetTransform(const plDocumentObject* pObject)
@@ -138,7 +146,8 @@ void plTerrainEditSettings::Load()
   m_Tab = static_cast<plTerrainEditTab::Enum>(plMath::Clamp(IntSetting("TerrainEdit.Tab", 0), 0, static_cast<plInt32>(plTerrainEditTab::Tiles)));
 
   const plInt32 iSculpt = IntSetting("TerrainEdit.SculptOp", plTerrainBrushOp::Raise);
-  m_SculptOp = (iSculpt >= plTerrainBrushOp::Raise && iSculpt <= plTerrainBrushOp::Noise) ? static_cast<plTerrainBrushOp::Enum>(iSculpt) : plTerrainBrushOp::Raise;
+  const bool bSculptOp = (iSculpt >= plTerrainBrushOp::Raise && iSculpt <= plTerrainBrushOp::Noise) || iSculpt == plTerrainBrushOp::Pattern || iSculpt == plTerrainBrushOp::Erode;
+  m_SculptOp = bSculptOp ? static_cast<plTerrainBrushOp::Enum>(iSculpt) : plTerrainBrushOp::Raise;
   m_PaintOp = IntSetting("TerrainEdit.PaintOp", plTerrainBrushOp::Paint) == plTerrainBrushOp::Erase ? plTerrainBrushOp::Erase : plTerrainBrushOp::Paint;
   m_HoleOp = IntSetting("TerrainEdit.HoleOp", plTerrainBrushOp::Hole) == plTerrainBrushOp::FillHole ? plTerrainBrushOp::FillHole : plTerrainBrushOp::Hole;
 
@@ -150,6 +159,16 @@ void plTerrainEditSettings::Load()
   m_uiLockedLayers = static_cast<plUInt32>(IntSetting("TerrainEdit.LockedLayers", 0));
   m_bShowLayer = plEditorUi::LoadSetting("TerrainEdit.ShowLayer") == "1";
   m_bLayerPanelCollapsed = plEditorUi::LoadSetting("TerrainEdit.LayerPanelCollapsed") == "1";
+  m_bBrushPanelCollapsed = plEditorUi::LoadSetting("TerrainEdit.BrushPanelCollapsed") == "1";
+  m_sBrushAsset = plEditorUi::LoadSetting("TerrainEdit.BrushAsset");
+
+  // the brush's own settings, as the reflection serializer wrote them
+  const plString sBrush = plEditorUi::LoadSetting("TerrainEdit.Brush");
+  if (!sBrush.IsEmpty())
+  {
+    plRawMemoryStreamReader reader(sBrush.GetData(), sBrush.GetElementCount());
+    plReflectionSerializer::ReadObjectPropertiesFromDDL(reader, *plGetStaticRTTI<plTerrainBrushPreset>(), &m_Brush);
+  }
 }
 
 void plTerrainEditSettings::Save() const
@@ -166,6 +185,15 @@ void plTerrainEditSettings::Save() const
   SaveNumber("TerrainEdit.LockedLayers", static_cast<plInt32>(m_uiLockedLayers));
   plEditorUi::SaveSetting("TerrainEdit.ShowLayer", m_bShowLayer ? "1" : "0");
   plEditorUi::SaveSetting("TerrainEdit.LayerPanelCollapsed", m_bLayerPanelCollapsed ? "1" : "0");
+  plEditorUi::SaveSetting("TerrainEdit.BrushPanelCollapsed", m_bBrushPanelCollapsed ? "1" : "0");
+  plEditorUi::SaveSetting("TerrainEdit.BrushAsset", m_sBrushAsset);
+
+  plContiguousMemoryStreamStorage storage;
+  plMemoryStreamWriter writer(&storage);
+  plReflectionSerializer::WriteObjectToDDL(writer, plGetStaticRTTI<plTerrainBrushPreset>(), &m_Brush, false, plOpenDdlWriter::TypeStringMode::Compliant);
+  plStringBuilder sBrush;
+  sBrush.SetSubString_ElementCount(reinterpret_cast<const char*>(storage.GetData()), storage.GetStorageSize32());
+  plEditorUi::SaveSetting("TerrainEdit.Brush", sBrush);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -277,6 +305,9 @@ void plTerrainEditContext::SetTab(plTerrainEditTab::Enum tab)
 
 void plTerrainEditContext::SetOp(plTerrainBrushOp::Enum op)
 {
+  // another brush than the asset's: the Brushes panel no longer shows the asset as the one in use
+  m_Settings.m_sBrushAsset.Clear();
+
   switch (op)
   {
     case plTerrainBrushOp::Paint:
@@ -613,6 +644,15 @@ void plTerrainEditContext::SetLayerPanelCollapsed(bool bCollapsed)
   Notify();
 }
 
+void plTerrainEditContext::SetSidePanelCollapsed(bool bCollapsed)
+{
+  if (m_Settings.m_Tab == plTerrainEditTab::Sculpt)
+    m_Settings.m_bBrushPanelCollapsed = bCollapsed;
+  else
+    m_Settings.m_bLayerPanelCollapsed = bCollapsed;
+  Notify();
+}
+
 //////////////////////////////////////////////////////////////////////////
 // ring
 
@@ -912,6 +952,27 @@ plTerrainBrushStamp plTerrainEditContext::MakeStamp(const plVec2& vCenter, plTer
   // the base layer is what Erase paints; a lock on it is left over from another terrain
   const plUInt8 uiBase = GetBaseLayer();
   stamp.m_uiLockedLayers = m_Settings.m_uiLockedLayers & (uiBase < 32 ? ~(1u << uiBase) : ~0u);
+
+  // the brush's own settings: the pattern, erosion
+  const plTerrainBrushPreset& brush = m_Settings.m_Brush;
+  const plAngle direction = plAngle::MakeFromRadian(plMath::ATan2(m_vStrokeDirection.y, m_vStrokeDirection.x).GetRadian());
+  if (op == plTerrainBrushOp::Pattern || ((op == plTerrainBrushOp::Paint || op == plTerrainBrushOp::Erase) && brush.m_bPaintThroughPattern))
+  {
+    stamp.m_pPattern = &GetBrushPattern();
+    stamp.m_PatternMapping = brush.GetPatternMapping(direction);
+  }
+  if (op == plTerrainBrushOp::Pattern)
+  {
+    stamp.m_fAmount = brush.m_fPatternAmount;
+    stamp.m_bInvert = m_bStrokeInvert;
+  }
+  if (op == plTerrainBrushOp::Erode)
+  {
+    const plTerrainBrushStamp erosion = brush.MakeStamp(vCenter, nullptr);
+    stamp.m_Erosion = erosion.m_Erosion;
+    stamp.m_Erosion.m_uiSeed = m_uiStrokeSeed * 7919u + m_uiStrokeDabs;
+    stamp.m_uiDepositLayer = erosion.m_uiDepositLayer;
+  }
   return stamp;
 }
 
@@ -938,6 +999,8 @@ void plTerrainEditContext::BeginStroke(const Hit& hit, plTerrainBrushOp::Enum op
 {
   m_bStroke = true;
   m_StrokeOp = op;
+  m_bStrokeInvert = op == plTerrainBrushOp::Pattern && (m_uiModifiers & plEditorInputEvent::Control) != 0;
+  ++m_uiStrokeSeed;
   m_StrokeTime = plTime::MakeZero();
   m_uiStrokeDabs = 0;
 
@@ -962,11 +1025,15 @@ void plTerrainEditContext::ContinueStroke(const Hit& hit)
   if (!m_bStroke || !hit.m_bValid)
     return;
 
-  // dabs along the way, so a fast stroke stays continuous
-  const float fSpacing = plMath::Max(m_Settings.m_fRadius * s_fDabSpacing, 0.05f);
+  // dabs along the way, so a fast stroke stays continuous; Stamp patterns go one copy apart
+  float fSpacing = plMath::Max(m_Settings.m_fRadius * s_fDabSpacing, 0.05f);
+  if (m_StrokeOp == plTerrainBrushOp::Pattern && !m_Settings.m_Brush.m_bPatternTile)
+    fSpacing = plMath::Max(fSpacing, 2.0f * m_Settings.m_fRadius * m_Settings.m_Brush.m_fPatternScale);
   const plVec2 vTarget = hit.m_vPosition.GetAsVec2();
   const plVec2 vDelta = vTarget - m_vLastDab;
   const float fLength = vDelta.GetLength();
+  if (fLength > 0.001f)
+    m_vStrokeDirection = vDelta / fLength;
 
   const plUInt32 uiSteps = static_cast<plUInt32>(fLength / fSpacing);
   for (plUInt32 i = 1; i <= uiSteps; ++i)
@@ -997,7 +1064,10 @@ void plTerrainEditContext::Dab(const plVec2& vCenter)
     target.m_bTouched = true;
     target.m_Before = target.m_pTile->m_Data;
 
-    if (IsLayerOp(m_StrokeOp) && !target.m_pTile->m_Data.HasLayers())
+    // Pattern rises toward the ground as the stroke found it
+    m_TileSet.ModifyTile(target.m_uiSetIndex).m_pStrokeBase = &target.m_Before;
+
+    if (PaintsLayers(m_StrokeOp, m_Settings) && !target.m_pTile->m_Data.HasLayers())
     {
       target.m_pTile->m_Data.EnsureLayers(target.m_pTile->m_uiBaseLayer);
       target.m_pTile->m_bPreviewed = false; // the engine needs the new layers of the whole tile
@@ -1061,6 +1131,9 @@ void plTerrainEditContext::EndStroke(bool bCancel)
 
   m_bStroke = false;
   m_LastStrokeTime = m_StrokeTime;
+
+  for (plUInt32 i = 0; i < m_TileSet.GetCount(); ++i)
+    m_TileSet.ModifyTile(i).m_pStrokeBase = nullptr;
   m_uiLastStrokeDabs = m_uiStrokeDabs;
 
   if (bCancel)
@@ -1607,6 +1680,21 @@ plEditorInput plTerrainEditContext::DoKeyPressEvent(const plEditorInputEvent& e)
 
     m_Settings.m_uiLayer = layers[uiRow];
     SetOp(plTerrainBrushOp::Paint);
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
+  // the Sculpt tab: 1 to 8 pick the Brushes panel's rows
+  if (m_Settings.m_Tab == plTerrainEditTab::Sculpt && uiLetter >= '1' && uiLetter <= '8')
+  {
+    plHybridArray<BrushRow, 16> rows;
+    GetBrushRows(rows);
+    const plUInt32 uiRow = uiLetter - '1';
+    if (uiRow >= rows.GetCount())
+      return plEditorInput::MayBeHandledByOthers;
+
+    const plStatus used = UseBrush(rows[uiRow]);
+    if (used.Failed())
+      plLog::Warning("Terrain: {}", used.m_sMessage);
     return plEditorInput::WasExclusivelyHandled;
   }
 

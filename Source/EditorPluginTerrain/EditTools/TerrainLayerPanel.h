@@ -1,7 +1,9 @@
 #pragma once
 
 #include <EditorPluginTerrain/EditorPluginTerrainDLL.h>
+#include <EditorPluginTerrain/EditTools/TerrainSidePanel.h>
 #include <EditorUi/Runtime.h>
+#include <Foundation/Containers/Map.h>
 
 class plEditorUiContent;
 class plEditorUiEngineViewPanel;
@@ -10,7 +12,13 @@ class plTerrainEditContext;
 struct plTerrainEditEvent;
 struct plEditorUiPointerEvent;
 
-/// \brief The Paint tab's layer panel, docked along a viewport's right edge and drawn by the engine UI over the view.
+/// \brief The Terrain mode's side panel, docked along a viewport's right edge and drawn by the engine UI over the view:
+/// the Layers panel in the Paint tab and the Brushes panel in the Sculpt tab, both built by plTerrainSidePanel.
+///
+/// Brushes: the built-in brushes and the project's Terrain Brush assets with their thumbnails and keys 1 to 8, "+ New
+/// brush" and "Save to asset", and the active brush's own settings above Radius, Strength and Softness.
+///
+/// Layers:
 ///
 /// One row per paint layer (plTerrainEditContext::GetPanelLayers()), in slot order: its key (1 to 8), the layer's
 /// texture as a thumbnail (its colour when the material names no image), its name, slot and coverage, and a lock that
@@ -18,7 +26,7 @@ struct plEditorUiPointerEvent;
 /// locked. A click on a row paints with that layer. Under the rows, the brush's Radius, Strength and Softness.
 ///
 /// » in the header collapses the panel to a 30 px tab at the view's edge that shows the active layer; « or a click on
-/// the tab brings it back. Which way it was left is remembered (plTerrainEditSettings::m_bLayerPanelCollapsed).
+/// the tab brings it back. Which way it was left is remembered (plTerrainEditSettings::m_bLayerPanelCollapsed, m_bBrushPanelCollapsed).
 ///
 /// A card follows the cursor over the terrain with the layers under the brush, strongest first.
 ///
@@ -61,7 +69,9 @@ private:
   void Detach();
   plString ComputeLayout() const;
   void Rebuild();
-  void BuildTab(const plVec2& vView);
+  void FillDesc(plTerrainSidePanelDesc& out_desc, plTerrainSidePanelRow& out_active) const;
+  void WriteBrushSettings();
+  void ReadBrushSettings();
   void RebuildCard();
   void PlaceCard();
   void RebuildRing();
@@ -77,6 +87,7 @@ private:
   plEventSubscriptionID m_ViewSubscription = 0;
   plEditorUiTimerGroup m_Timers;
 
+  plMap<plString, float> m_ShownSettings; ///< the brush settings' slider values the panel shows
   ShownSliders m_PanelSliders;
   ShownSliders m_RingSliders;
 
