@@ -1,6 +1,7 @@
 #include <EditorPluginTerrain/EditorPluginTerrainPCH.h>
 
 #include <EditorPluginTerrain/Actions/TerrainActions.h>
+#include <EditorPluginTerrain/Brushes/TerrainBrushAsset.h>
 #include <EditorPluginTerrain/EditTools/TerrainTileStore.h>
 #include <EditorUi/Runtime.h>
 #include <EditorUi/Widgets.h>
@@ -72,6 +73,7 @@ PL_PLUGIN_ON_LOADED()
 
   plTerrainActions::RegisterActions();
   plTerrainActions::MapActions();
+  plTerrainBrushAssetDocumentManager::RegisterActionMaps();
 
   s_pDeferredLoad = PL_DEFAULT_NEW(plEditorUiTimerGroup);
   plPlugin::Events().AddEventHandler(PluginEventHandler);
