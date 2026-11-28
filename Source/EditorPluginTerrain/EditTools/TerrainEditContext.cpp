@@ -478,7 +478,9 @@ void plTerrainEditContext::Refresh()
 
   m_Targets = std::move(targets);
   m_Hover = Hit();
+  m_sUnderBrush.Clear();
 
+  UpdateLayerSource();
   UpdateCoverage();
   UpdateBrushVisuals();
   UpdateInfoText();
@@ -534,6 +536,117 @@ void plTerrainEditContext::GetLayerCoverage(plDynamicArray<plUInt8>& out_layers,
     out_layers.PushBack(m_CoverageLayers[i]);
     out_shares.PushBack(m_CoverageShares[i]);
   }
+}
+
+//////////////////////////////////////////////////////////////////////////
+// layers
+
+void plTerrainEditContext::UpdateLayerSource()
+{
+  // the layers come from the material of the first editable tile; one terrain shares one material
+  plString sMaterial;
+  if (const Target* pReference = GetReferenceTarget())
+  {
+    plScene2Document* pScene2 = GetScene2(m_pDocument);
+    plPartitionEditing* pPartition = (pScene2 != nullptr && pScene2->IsPartitionMode()) ? pScene2->GetPartitionEditing() : nullptr;
+    const plDocumentObject* pComponent = pPartition != nullptr ? pPartition->FindObject(pReference->m_Component) : m_pDocument->GetObjectManager()->GetObject(pReference->m_Component);
+    if (pComponent != nullptr)
+      sMaterial = pComponent->GetTypeAccessor().GetValue("Material").ConvertTo<plString>();
+  }
+
+  if (m_pLayerSource != nullptr && sMaterial == m_sLayerMaterial)
+    return;
+
+  m_sLayerMaterial = sMaterial;
+  m_pLayerSource = plTerrainLayerSource::Create(sMaterial);
+}
+
+plTerrainLayerInfo plTerrainEditContext::GetLayerInfo(plUInt8 uiLayer) const
+{
+  if (m_pLayerSource != nullptr)
+    return m_pLayerSource->GetLayer(uiLayer);
+
+  plTerrainLayerInfo info;
+  info.m_uiIndex = uiLayer;
+  plStringBuilder sName;
+  sName.SetFormat("Layer {}", uiLayer);
+  info.m_sName = sName;
+  info.m_Swatch = plColorGammaUB(128, 128, 128);
+  return info;
+}
+
+plUInt8 plTerrainEditContext::GetBaseLayer() const
+{
+  const Target* pReference = GetReferenceTarget();
+  return (pReference != nullptr && pReference->m_pTile != nullptr) ? pReference->m_pTile->m_uiBaseLayer : 0;
+}
+
+plString plTerrainEditContext::ComputeUnderBrush() const
+{
+  if (!m_Hover.m_bValid)
+    return {};
+
+  float fHeight = 0.0f;
+  plUInt32 uiTile = plInvalidIndex;
+  if (!m_TileSet.SampleHeight(m_Hover.m_vPosition.GetAsVec2(), fHeight, &uiTile))
+    return {};
+
+  const Target* pTarget = nullptr;
+  for (const Target& target : m_Targets)
+  {
+    if (target.m_uiSetIndex == uiTile && target.m_pTile != nullptr)
+      pTarget = &target;
+  }
+  if (pTarget == nullptr)
+    return {};
+
+  // the vertex nearest the brush centre
+  const plTerrainTileData& data = pTarget->m_pTile->m_Data;
+  const plTerrainTileSet::Tile& tile = m_TileSet.GetTile(uiTile);
+  const plVec2 vLocal = (m_Hover.m_vPosition.GetAsVec2() - tile.m_vOrigin.GetAsVec2()) / tile.m_fGridSpacing;
+  const plUInt32 uiLast = data.GetCellsPerSide();
+  const plUInt32 uiX = static_cast<plUInt32>(plMath::Clamp(plMath::Round(vLocal.x), 0.0f, static_cast<float>(uiLast)));
+  const plUInt32 uiY = static_cast<plUInt32>(plMath::Clamp(plMath::Round(vLocal.y), 0.0f, static_cast<float>(uiLast)));
+
+  plStringBuilder s;
+  if (!data.HasLayers())
+  {
+    s.SetFormat("{} 100 %", GetLayerInfo(pTarget->m_pTile->m_uiBaseLayer).m_sName);
+    return s;
+  }
+
+  const plUInt64 uiPacked = data.GetLayers(uiX, uiY);
+  if (plTerrainTileData::IsHole(uiPacked))
+    return "a hole";
+
+  plUInt8 indices[3], weights[3];
+  plTerrainTileData::UnpackLayers(uiPacked, indices, weights);
+
+  plUInt32 uiTotal = 0;
+  for (plUInt32 i = 0; i < 3; ++i)
+    uiTotal += weights[i];
+  if (uiTotal == 0)
+    return {};
+
+  // strongest first
+  plUInt32 order[3] = {0, 1, 2};
+  for (plUInt32 i = 1; i < 3; ++i)
+    for (plUInt32 j = i; j > 0 && weights[order[j]] > weights[order[j - 1]]; --j)
+      plMath::Swap(order[j], order[j - 1]);
+
+  for (plUInt32 o : order)
+  {
+    if (weights[o] == 0)
+      continue;
+    // rounded to 5 %, so the line does not change at every step of the mouse
+    const plUInt32 uiPercent = static_cast<plUInt32>(plMath::Round(weights[o] * 20.0f / uiTotal)) * 5;
+    if (uiPercent == 0)
+      continue;
+    if (!s.IsEmpty())
+      s.Append(" \xC2\xB7 ");
+    s.AppendFormat("{} {} %", GetLayerInfo(indices[o]).m_sName, uiPercent);
+  }
+  return s;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1124,14 +1237,22 @@ plEditorInput plTerrainEditContext::DoMouseMoveEvent(const plEditorInputEvent& e
   m_Hover = Raycast(m_vMouse);
 
   if (m_bStroke)
-  {
     ContinueStroke(m_Hover);
-    UpdateBrushVisuals();
-    return plEditorInput::WasExclusivelyHandled;
+
+  // the Paint tab names the layers under the brush
+  if (m_Settings.m_Tab == plTerrainEditTab::Paint)
+  {
+    const plString sUnderBrush = ComputeUnderBrush();
+    if (sUnderBrush != m_sUnderBrush)
+    {
+      m_sUnderBrush = sUnderBrush;
+      UpdateInfoText();
+      Broadcast();
+    }
   }
 
   UpdateBrushVisuals();
-  return plEditorInput::MayBeHandledByOthers;
+  return m_bStroke ? plEditorInput::WasExclusivelyHandled : plEditorInput::MayBeHandledByOthers;
 }
 
 plEditorInput plTerrainEditContext::DoWheelEvent(const plEditorInputEvent& e)
@@ -1464,12 +1585,18 @@ void plTerrainEditContext::UpdateInfoText()
     }
     else if (m_Settings.m_Tab == plTerrainEditTab::Paint)
     {
-      sInfo.AppendFormat(" \xC2\xB7 drag to {} layer {} \xC2\xB7 Ctrl erases", GetOpVerb(op), m_Settings.m_uiLayer);
+      const plTerrainLayerInfo layer = GetLayerInfo(m_Settings.m_uiLayer);
+      if (op == plTerrainBrushOp::Erase)
+        sInfo.AppendFormat(" \xC2\xB7 drag to erase back to {} \xC2\xB7 Ctrl paints {}", GetLayerInfo(GetBaseLayer()).m_sName, layer.m_sName);
+      else
+        sInfo.AppendFormat(" \xC2\xB7 drag to paint {} \xC2\xB7 Ctrl erases back to {}", layer.m_sName, GetLayerInfo(GetBaseLayer()).m_sName);
       for (plUInt32 i = 0; i < m_CoverageLayers.GetCount(); ++i)
       {
         if (m_CoverageLayers[i] == m_Settings.m_uiLayer)
           sInfo.AppendFormat(" \xC2\xB7 covers {} %", plArgF(m_CoverageShares[i] * 100.0f, 1));
       }
+      if (!m_sUnderBrush.IsEmpty())
+        sInfo.AppendFormat(" \xC2\xB7 under the brush: {}", m_sUnderBrush);
     }
     else
     {

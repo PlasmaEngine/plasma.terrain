@@ -38,7 +38,11 @@ namespace
     plString m_sTooltip;
     bool m_bActive = false;
     bool m_bSeparatorBefore = false;
+    bool m_bSwatch = false;          ///< a paint layer chip: a square of the layer's colour before the label
+    plColorGammaUB m_Swatch;
   };
+
+  constexpr float s_fSwatchSize = 12.0f;
 
   void Place(plUiElement* pElement, float x, float y, float fWidth, float fHeight)
   {
@@ -54,7 +58,7 @@ namespace
   float GetChipWidth(const Chip& chip)
   {
     const float fLabel = chip.m_sLabel.IsEmpty() ? 0.0f : plMath::Ceil(plEditorUi::MeasureText(chip.m_sLabel, s_uiChipFontSize));
-    return 8.0f + fLabel + (chip.m_sKey.IsEmpty() ? 0.0f : 6.0f + GetKeyWidth(chip.m_sKey)) + 8.0f;
+    return 8.0f + (chip.m_bSwatch ? s_fSwatchSize + 6.0f : 0.0f) + fLabel + (chip.m_sKey.IsEmpty() ? 0.0f : 6.0f + GetKeyWidth(chip.m_sKey)) + 8.0f;
   }
 
   void BuildKeyCap(plUiElement* pParent, plStringView sKey, float x, float y)
@@ -102,6 +106,17 @@ namespace
     }
 
     float fX = 8.0f;
+    if (chip.m_bSwatch)
+    {
+      plUiPanel* pSwatch = Panel(pButton);
+      Place(pSwatch, fX, (s_fChipHeight - s_fSwatchSize) * 0.5f, s_fSwatchSize, s_fSwatchSize);
+      pSwatch->m_Color = chip.m_Swatch;
+      pSwatch->m_vCornerRadius = plVec4(3);
+      pSwatch->m_fBorderWidth = 1.0f;
+      pSwatch->m_BorderColor = Line();
+      fX += s_fSwatchSize + 6.0f;
+    }
+
     if (!chip.m_sLabel.IsEmpty())
     {
       const float fLabel = plMath::Ceil(MeasureText(chip.m_sLabel, s_uiChipFontSize));
@@ -443,11 +458,16 @@ void plTerrainEditStrip::Rebuild()
     AddChip(chips, "PaintLayer", "Paint", "1", "Add the layer (1); Ctrl erases", s.m_PaintOp == plTerrainBrushOp::Paint, true);
     AddChip(chips, "Erase", "Erase", "2", "Take layers back to the tile's base layer (2); Ctrl paints", s.m_PaintOp == plTerrainBrushOp::Erase);
 
-    plStringBuilder sLayer;
-    sLayer.SetFormat("Layer {}", s.m_uiLayer);
-    AddChip(chips, "LayerDown", "\xE2\x97\x80", {}, "The previous layer slot of the terrain material", false, true);
-    AddChip(chips, "LayerShown", sLayer, {}, "The layer slot of the terrain material that Paint adds (0 to 31)", true);
-    AddChip(chips, "LayerUp", "\xE2\x96\xB6", {}, "The next layer slot", false);
+    // the layer Paint adds, by name and colour; the strip's font has no arrow glyphs, so plain < and >
+    const plTerrainLayerInfo active = m_pContext->GetLayerInfo(s.m_uiLayer);
+    const plUInt8 uiBase = m_pContext->GetBaseLayer();
+    plStringBuilder sTip;
+    sTip.SetFormat("The layer Paint adds: {} (layer {} of the terrain material){}", active.m_sName, s.m_uiLayer, s.m_uiLayer == uiBase ? ", the tiles' base layer" : "");
+    AddChip(chips, "LayerDown", "<", {}, "The previous layer of the terrain material", false, true);
+    Chip& shown = AddChip(chips, "LayerShown", active.m_sName, {}, sTip, true);
+    shown.m_bSwatch = true;
+    shown.m_Swatch = active.m_Swatch;
+    AddChip(chips, "LayerUp", ">", {}, "The next layer of the terrain material", false);
 
     // the layers already on the tiles, to pick from
     plHybridArray<plUInt8, 8> layers;
@@ -455,11 +475,14 @@ void plTerrainEditStrip::Rebuild()
     m_pContext->GetLayerCoverage(layers, shares, s_uiCoverageChips);
     for (plUInt32 i = 0; i < layers.GetCount(); ++i)
     {
-      plStringBuilder sName, sLabel, sTip;
+      const plTerrainLayerInfo info = m_pContext->GetLayerInfo(layers[i]);
+      plStringBuilder sName, sLabel;
       sName.SetFormat("Layer_{}", layers[i]);
-      sLabel.SetFormat("{} \xC2\xB7 {} %", layers[i], plArgF(shares[i] * 100.0f, 0));
-      sTip.SetFormat("Layer {} covers {} % of the tiles; click to paint it", layers[i], plArgF(shares[i] * 100.0f, 1));
-      AddChip(chips, sName, sLabel, {}, sTip, layers[i] == s.m_uiLayer, i == 0);
+      sLabel.SetFormat("{}{} {} %", info.m_sName, layers[i] == uiBase ? " (base)" : "", plArgF(shares[i] * 100.0f, 0));
+      sTip.SetFormat("{} (layer {}) covers {} % of the tiles{}; click to paint it", info.m_sName, layers[i], plArgF(shares[i] * 100.0f, 1), layers[i] == uiBase ? ", the base layer unpainted ground shows" : "");
+      Chip& chip = AddChip(chips, sName, sLabel, {}, sTip, layers[i] == s.m_uiLayer, i == 0);
+      chip.m_bSwatch = true;
+      chip.m_Swatch = info.m_Swatch;
     }
   }
   else if (s.m_Tab == plTerrainEditTab::Holes)

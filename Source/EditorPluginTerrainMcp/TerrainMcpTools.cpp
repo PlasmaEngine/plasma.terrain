@@ -22,6 +22,7 @@ private:
   void Import(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
   void Export(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
   void AddTile(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
+  void Layers(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
 };
 
 // clang-format off
@@ -136,6 +137,14 @@ void plMcpTerrainTool::GetSupportedTools(plDynamicArray<plMcpToolDesc>& out_tool
                        "heights continue the neighbours' edges, so the shared edge matches. Starts the Terrain mode. One undo step.";
     d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,"x":{"type":"number"},"y":{"type":"number"}},"required":["document","x","y"]})";
   }
+  {
+    plMcpToolDesc& d = out_tools.ExpandAndGetRef();
+    d.m_sName = "terrain_layers";
+    d.m_sDescription = "The paint layers as the Terrain mode shows them: for the layer Paint adds, the tiles' base layer and every layer painted on the "
+                       "tiles in view, the layer index, its name and swatch colour (from the terrain material) and its share of the vertices. "
+                       "Starts the Terrain mode.";
+    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(},"required":["document"]})";
+  }
 }
 
 void plMcpTerrainTool::Execute(plStringView sToolName, const plVariantDictionary& arguments, plMcpToolResult& out_result)
@@ -159,6 +168,8 @@ void plMcpTerrainTool::Execute(plStringView sToolName, const plVariantDictionary
     Export(pDocument, arguments, out_result);
   else if (sToolName == "terrain_add_tile")
     AddTile(pDocument, arguments, out_result);
+  else if (sToolName == "terrain_layers")
+    Layers(pDocument, arguments, out_result);
   else
     out_result.SetError("Unknown terrain tool.");
 }
@@ -262,6 +273,50 @@ void plMcpTerrainTool::AddTile(plGameObjectDocument* pDocument, const plVariantD
   }
 
   out_result.m_sText.SetFormat(R"({"added":[{},{}],"tilesBefore":{},"tilesAfter":{}})", iX, iY, uiBefore, pContext->GetTargetCount());
+}
+
+void plMcpTerrainTool::Layers(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)
+{
+  PL_IGNORE_UNUSED(args);
+
+  plTerrainEditContext* pContext = GetContext(pDocument, out_result);
+  if (pContext == nullptr)
+    return;
+
+  auto appendLayer = [&](plStringBuilder& s, plUInt8 uiLayer, float fShare)
+  {
+    const plTerrainLayerInfo info = pContext->GetLayerInfo(uiLayer);
+    s.AppendFormat(R"({"index":{},"name":")", uiLayer);
+    for (auto it = info.m_sName.GetIteratorFront(); it.IsValid(); ++it)
+    {
+      const plUInt32 c = it.GetCharacter();
+      if (c == '"' || c == '\\')
+        s.Append('\\');
+      s.Append(c);
+    }
+    s.AppendFormat(R"(","swatch":"#{}{}{}","fromTexture":{})", plArgU(info.m_Swatch.r, 2, true, 16), plArgU(info.m_Swatch.g, 2, true, 16), plArgU(info.m_Swatch.b, 2, true, 16), info.m_sTexture.IsEmpty() ? "false" : "true");
+    if (fShare >= 0.0f)
+      s.AppendFormat(R"(,"share":{})", plArgF(fShare, 4));
+    s.Append("}");
+  };
+
+  plHybridArray<plUInt8, 32> layers;
+  plHybridArray<float, 32> shares;
+  pContext->GetLayerCoverage(layers, shares, 32);
+
+  plStringBuilder& s = out_result.m_sText;
+  s = R"({"active":)";
+  appendLayer(s, pContext->GetSettings().m_uiLayer, -1.0f);
+  s.Append(R"(,"base":)");
+  appendLayer(s, pContext->GetBaseLayer(), -1.0f);
+  s.Append(R"(,"painted":[)");
+  for (plUInt32 i = 0; i < layers.GetCount(); ++i)
+  {
+    if (i > 0)
+      s.Append(",");
+    appendLayer(s, layers[i], shares[i]);
+  }
+  s.Append("]}");
 }
 
 void plMcpTerrainTool::Sample(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)

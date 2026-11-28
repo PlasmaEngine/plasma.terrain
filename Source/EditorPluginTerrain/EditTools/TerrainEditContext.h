@@ -2,6 +2,7 @@
 
 #include <EditorEngineProcessFramework/Gizmos/GizmoHandle.h>
 #include <EditorFramework/Gizmos/GizmoBase.h>
+#include <EditorPluginTerrain/EditTools/TerrainLayerSource.h>
 #include <EditorPluginTerrain/EditTools/TerrainTileStore.h>
 #include <Foundation/Time/Time.h>
 #include <TerrainPlugin/Editing/TerrainTileSet.h>
@@ -113,6 +114,12 @@ public:
   plUInt32 GetTargetCount() const { return m_Targets.GetCount(); }
   plUInt32 GetEditableCount() const;
 
+  /// The name and colour of a paint layer, from the targets' material (plTerrainLayerSource).
+  plTerrainLayerInfo GetLayerInfo(plUInt8 uiLayer) const;
+
+  /// The base layer of the first editable target: what Erase paints back.
+  plUInt8 GetBaseLayer() const;
+
   /// The layers painted on the targets, strongest first (index, share of the vertices 0 to 1), at most \a uiMax.
   void GetLayerCoverage(plDynamicArray<plUInt8>& out_layers, plDynamicArray<float>& out_shares, plUInt32 uiMax) const;
 
@@ -200,6 +207,10 @@ private:
   void Dab(const plVec2& vCenter);
   void SendPreviews(bool bForce);
 
+  // layers
+  void UpdateLayerSource();
+  plString ComputeUnderBrush() const; ///< "Dirt 62 % · Grass 38 %" at the hovered vertex; empty off the terrain
+
   // visuals
   void UpdateBrushVisuals();
   void UpdateInfoText();
@@ -219,6 +230,9 @@ private:
   plTerrainEditSettings m_Settings;
   plDynamicArray<Target> m_Targets;
   plTerrainTileSet m_TileSet;
+  plUniquePtr<plTerrainLayerSource> m_pLayerSource;
+  plString m_sLayerMaterial; ///< the material m_pLayerSource was made for
+  plString m_sUnderBrush;
   plHybridArray<plUInt8, 8> m_CoverageLayers;
   plHybridArray<float, 8> m_CoverageShares;
   plUInt32 m_uiLoadedLayers = 0;
