@@ -7,6 +7,7 @@
 #include <RendererCore/Shader/ShaderResource.h>
 #include <RendererFoundation/Device/Device.h>
 #include <RendererFoundation/Resources/ReadbackHelper.h>
+#include <TerrainPlugin/Editing/TerrainTileData.h>
 #include <TerrainPlugin/TerrainPluginDLL.h>
 
 // Dual C++/HLSL headers — included here for TerrainBrushData and VoxelGpuVertex/VoxelMeshCounts
@@ -119,6 +120,16 @@ struct plTerrainData_Heightfield
   plDynamicArray<plUInt8> m_CpuDominantMaterialIndices;
   plGALReadbackBufferHelper* m_pHeightReadback = nullptr;
   plGALReadbackBufferHelper* m_pMaskReadback = nullptr;
+
+  /// What the patch bakes from: its height image and layer map as read at the last bake, or the tile an editor set with
+  /// plTerrainSystem::SetSourceOverride(). Neighbouring patches read its edge from here for their border rings.
+  plTerrainTileData m_Source;
+  /// The source was set by an editor; the images are not read until plTerrainSystem::ClearSourceOverride().
+  bool m_bSourceOverride = false;
+  /// Hash of the source, the transform and the grid spacing at the last bake. When it changes, the neighbours re-bake.
+  plUInt64 m_uiSourceKey = 0;
+  /// The patches whose source the last bake read for its border rings. They re-bake when this patch changes or goes.
+  plHybridArray<plUInt32, 8> m_BorderNeighbours;
 };
 
 struct plTerrainData_Voxel
@@ -206,6 +217,33 @@ public:
   /// Returns the number of quads per side (= resolution enum value) for the given patch.
   plUInt32 GetCellsPerSide(plUInt32 uiPatchIndex) const;
 
+  /// \name Editing the source
+  ///
+  /// An editor shows edits before it writes the patch's images by setting the source directly. The override stays
+  /// until ClearSourceOverride(), e.g. once the images it wrote have reloaded.
+  ///@{
+
+  /// Bakes the patch from \a source instead of its images. \a source must match the patch's resolution.
+  void SetSourceOverride(plUInt32 uiPatchIndex, const plTerrainTileData& source);
+
+  /// The patch's source for in-place edits, overriding the images from now on. Starts as what the patch bakes from.
+  /// The patch re-bakes at the next render.
+  plTerrainTileData& ModifySourceOverride(plUInt32 uiPatchIndex);
+
+  /// Bakes the patch from its images again.
+  void ClearSourceOverride(plUInt32 uiPatchIndex);
+
+  bool HasSourceOverride(plUInt32 uiPatchIndex) const;
+
+  /// What the patch bakes from: the override, else its images (read now if the patch has not baked yet).
+  const plTerrainTileData& GetSource(plUInt32 uiPatchIndex);
+
+  /// Fills the neighbours the bake reads the patch's border rings from: patches of the same resolution, size,
+  /// orientation and scale whose origin is one patch size away along X, Y or both.
+  void FindNeighbours(plUInt32 uiPatchIndex, plTerrainTileNeighbours& out_neighbours, plUInt32* out_pIndices = nullptr);
+
+  ///@}
+
   /// Enables or disables GPU readback for physics collision on this patch.
   /// Does NOT mark the patch dirty; call this every frame to keep the flag current.
   void SetNeedsColliderReadback(plUInt32 uiPatchIndex, bool bEnable);
@@ -274,6 +312,13 @@ private:
   void DestroyPublishedResources();
 
   void InternalRemoveHeightfield(plUInt32& uiPatchIndex);
+
+  /// Reads the source of a patch without an override from its images.
+  void ReadSourceFromImages(plTerrainData_Heightfield& ref_patch);
+
+  /// Refreshes the sources of the dirty patches; a patch whose source or placement changed makes its old and new
+  /// neighbours re-bake, since their border rings read it.
+  void RefreshSources();
 
   void UpdateTerrain();
   void UpdateHeightfield(plUInt32 uiIndex, plRenderContext* pRenderContext, plGALDevice* pDevice, plGALCommandEncoder* pCommandEncoder);
