@@ -8,6 +8,7 @@ class plEditorUiEngineViewPanel;
 class plEngineViewWidget;
 class plTerrainEditContext;
 struct plTerrainEditEvent;
+struct plEditorUiPointerEvent;
 
 /// \brief The Paint tab's layer panel, docked along a viewport's right edge and drawn by the engine UI over the view.
 ///
@@ -43,8 +44,17 @@ private:
   void TerrainEditEventHandler(const plTerrainEditEvent& e);
   void ViewDestroyingHandler(plEngineViewWidget& ref_view);
   void Poll();
-  void ReadSliders();
-  void WriteSliders();
+  /// The slider values a content shows, to tell its own drags from the context's changes.
+  struct ShownSliders
+  {
+    float m_fRadius = -1.0f;
+    float m_fStrength = -1.0f;
+    float m_fFalloff = -1.0f;
+  };
+
+  void ReadSliders(plEditorUiContent* pContent, ShownSliders& ref_shown);
+  void WriteSliders(plEditorUiContent* pContent, ShownSliders& ref_shown);
+  bool FilterRingPointer(const plEditorUiPointerEvent& e);
 
   bool FollowPanel();
   void Detach();
@@ -64,9 +74,8 @@ private:
   plEventSubscriptionID m_ViewSubscription = 0;
   plEditorUiTimerGroup m_Timers;
 
-  float m_fShownRadius = -1.0f;
-  float m_fShownStrength = -1.0f;
-  float m_fShownFalloff = -1.0f;
+  ShownSliders m_PanelSliders;
+  ShownSliders m_RingSliders;
 
   plString m_sLayout;
   plString m_sCardLayout;

@@ -1539,6 +1539,13 @@ plEditorInput plTerrainEditContext::DoKeyPressEvent(const plEditorInputEvent& e)
   if (m_bStroke)
     return plEditorInput::WasExclusivelyHandled;
 
+  // Ctrl+[ and Ctrl+] change the softness
+  if (e.HasModifier(plEditorInputEvent::Control) && !e.HasModifier(plEditorInputEvent::Alt) && (e.GetLetter() == '[' || e.GetLetter() == ']'))
+  {
+    SetFalloff(m_Settings.m_fFalloff + (e.GetLetter() == ']' ? 0.1f : -0.1f));
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
   if (e.HasModifier(plEditorInputEvent::Control) || e.HasModifier(plEditorInputEvent::Alt))
     return plEditorInput::MayBeHandledByOthers;
 

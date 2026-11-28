@@ -248,7 +248,7 @@ bool plTerrainLayerPanel::FollowPanel()
       { Activate(sElement); });
   };
   pContent->m_OnUpdate = [this]()
-  { ReadSliders(); };
+  { ReadSliders(m_pContent, m_PanelSliders); };
   m_pContent = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pContent, plFoundation::GetDefaultAllocator()));
 
   plEditorUiTerrainLayerContent* pCard = PL_DEFAULT_NEW(plEditorUiTerrainLayerContent, "Terrain.UnderBrush");
@@ -256,9 +256,12 @@ bool plTerrainLayerPanel::FollowPanel()
 
   plEditorUiTerrainLayerContent* pRing = PL_DEFAULT_NEW(plEditorUiTerrainLayerContent, "Terrain.LayerRing");
   pRing->m_OnElement = pContent->m_OnElement;
+  pRing->m_OnUpdate = [this]()
+  { ReadSliders(m_pRing, m_RingSliders); };
   m_pRing = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pRing, plFoundation::GetDefaultAllocator()));
 
-  m_fShownRadius = m_fShownStrength = m_fShownFalloff = -1.0f;
+  m_PanelSliders = ShownSliders();
+  m_RingSliders = ShownSliders();
   return true;
 }
 
@@ -321,10 +324,11 @@ void plTerrainLayerPanel::TerrainEditEventHandler(const plTerrainEditEvent& e)
   if (ComputeLayout() != m_sLayout)
     Rebuild();
   else
-    WriteSliders();
+    WriteSliders(m_pContent, m_PanelSliders);
 
   RebuildCard();
   RebuildRing();
+  WriteSliders(m_pRing, m_RingSliders);
 }
 
 void plTerrainLayerPanel::Poll()
@@ -343,51 +347,73 @@ void plTerrainLayerPanel::Poll()
     Rebuild();
 }
 
-void plTerrainLayerPanel::ReadSliders()
+void plTerrainLayerPanel::ReadSliders(plEditorUiContent* pContent, ShownSliders& ref_shown)
 {
-  if (m_pContent == nullptr || !m_pContent->IsReady() || !m_pContext->IsEditing() || m_fShownRadius < 0.0f)
+  if (pContent == nullptr || !pContent->IsReady() || !m_pContext->IsEditing() || ref_shown.m_fRadius < 0.0f)
     return;
 
-  auto& board = m_pContent->GetSurface()->GetBlackboard();
-  const float fRadius = board.GetEntryValue("Layers.RadiusSlider", m_fShownRadius).ConvertTo<float>();
-  const float fStrength = board.GetEntryValue("Layers.StrengthSlider", m_fShownStrength).ConvertTo<float>();
-  const float fFalloff = board.GetEntryValue("Layers.SoftnessSlider", m_fShownFalloff).ConvertTo<float>();
+  auto& board = pContent->GetSurface()->GetBlackboard();
+  const float fRadius = board.GetEntryValue("Layers.RadiusSlider", ref_shown.m_fRadius).ConvertTo<float>();
+  const float fStrength = board.GetEntryValue("Layers.StrengthSlider", ref_shown.m_fStrength).ConvertTo<float>();
+  const float fFalloff = board.GetEntryValue("Layers.SoftnessSlider", ref_shown.m_fFalloff).ConvertTo<float>();
 
-  if (fRadius != m_fShownRadius)
+  if (fRadius != ref_shown.m_fRadius)
   {
-    m_fShownRadius = fRadius;
+    ref_shown.m_fRadius = fRadius;
     m_pContext->SetRadius(SliderToRadius(fRadius));
   }
-  if (fStrength != m_fShownStrength)
+  if (fStrength != ref_shown.m_fStrength)
   {
-    m_fShownStrength = fStrength;
+    ref_shown.m_fStrength = fStrength;
     m_pContext->SetStrength(fStrength);
   }
-  if (fFalloff != m_fShownFalloff)
+  if (fFalloff != ref_shown.m_fFalloff)
   {
-    m_fShownFalloff = fFalloff;
+    ref_shown.m_fFalloff = fFalloff;
     m_pContext->SetFalloff(fFalloff);
   }
 }
 
-void plTerrainLayerPanel::WriteSliders()
+void plTerrainLayerPanel::WriteSliders(plEditorUiContent* pContent, ShownSliders& ref_shown)
 {
-  if (m_pContent == nullptr || !m_pContent->IsReady())
+  if (pContent == nullptr || !pContent->IsReady())
     return;
 
   const plTerrainEditSettings& settings = m_pContext->GetSettings();
-  auto& board = m_pContent->GetSurface()->GetBlackboard();
+  auto& board = pContent->GetSurface()->GetBlackboard();
 
-  m_fShownRadius = RadiusToSlider(settings.m_fRadius);
-  m_fShownStrength = settings.m_fStrength;
-  m_fShownFalloff = settings.m_fFalloff;
+  ref_shown.m_fRadius = RadiusToSlider(settings.m_fRadius);
+  ref_shown.m_fStrength = settings.m_fStrength;
+  ref_shown.m_fFalloff = settings.m_fFalloff;
 
-  board.SetEntryValue("Layers.RadiusSlider", m_fShownRadius);
-  board.SetEntryValue("Layers.StrengthSlider", m_fShownStrength);
-  board.SetEntryValue("Layers.SoftnessSlider", m_fShownFalloff);
+  board.SetEntryValue("Layers.RadiusSlider", ref_shown.m_fRadius);
+  board.SetEntryValue("Layers.StrengthSlider", ref_shown.m_fStrength);
+  board.SetEntryValue("Layers.SoftnessSlider", ref_shown.m_fFalloff);
   board.SetEntryValue("Layers.RadiusText", FormatRadius(settings.m_fRadius));
   board.SetEntryValue("Layers.StrengthText", FormatPercent(settings.m_fStrength));
   board.SetEntryValue("Layers.SoftnessText", FormatPercent(settings.m_fFalloff));
+}
+
+bool plTerrainLayerPanel::FilterRingPointer(const plEditorUiPointerEvent& e)
+{
+  if (e.m_Type != plEditorUiPointerEvent::Type::Wheel || e.m_fWheel == 0.0f)
+    return false;
+
+  // the wheel over a slider steps it: fine, or coarse with Shift
+  const bool bCoarse = e.HasModifier(plEditorUiPointerEvent::Shift);
+  const float fSteps = e.m_fWheel > 0.0f ? 1.0f : -1.0f;
+  const plTerrainEditSettings& s = m_pContext->GetSettings();
+
+  if (e.m_sElement == "Layers.RadiusSlider")
+    m_pContext->SetRadius(s.m_fRadius * plMath::Pow(bCoarse ? 1.25f : 1.05f, fSteps));
+  else if (e.m_sElement == "Layers.StrengthSlider")
+    m_pContext->SetStrength(s.m_fStrength + (bCoarse ? 0.1f : 0.02f) * fSteps);
+  else if (e.m_sElement == "Layers.SoftnessSlider")
+    m_pContext->SetFalloff(s.m_fFalloff + (bCoarse ? 0.1f : 0.02f) * fSteps);
+  else
+    return false;
+
+  return true;
 }
 
 plString plTerrainLayerPanel::ComputeLayout() const
@@ -659,7 +685,7 @@ void plTerrainLayerPanel::Rebuild()
   }
 
   m_pContent->SetDocument(Finish(pRoot));
-  WriteSliders();
+  WriteSliders(m_pContent, m_PanelSliders);
 
   const plRectFloat rect(vView.x - fWidth, 0.0f, fWidth, vView.y);
   const plRectFloat cover(0.0f, 0.0f, fWidth, vView.y);
@@ -925,10 +951,11 @@ void plTerrainLayerPanel::RebuildRing()
     cover.PushBack(plRectFloat(x, y, fSize, fSize));
   }
 
-  // the centre: what the brush paints now
+  // the centre: what the brush paints now and the brush's sliders, which the panel's follow
   {
     constexpr float fWidth = 168.0f;
-    constexpr float fHeight = 58.0f;
+    constexpr float fSliderRow = 20.0f;
+    constexpr float fHeight = 8.0f + 20.0f + 3 * fSliderRow + 4.0f + 13.0f + 6.0f;
     const float x = vLocalCenter.x - fWidth * 0.5f;
     const float y = vLocalCenter.y - fHeight * 0.5f;
 
@@ -946,14 +973,60 @@ void plTerrainLayerPanel::RebuildRing()
     pName->m_hFont = GetStrongFont();
     pName->m_HAlign = plUiTextHAlign::Center;
 
-    plUiText* pHint = Label(pCentre, "Let go of Space on a layer to pick it", 6.0f, 26.0f, fWidth - 12.0f, 13.0f, Muted(), MinFontSize);
+    struct SliderDesc
+    {
+      const char* m_szLabel;
+      const char* m_szValue;
+      const char* m_szText;
+      const char* m_szTooltip;
+    };
+
+    const SliderDesc sliders[] = {
+      {"Radius", "Layers.RadiusSlider", "Layers.RadiusText", "Drag, or scroll for fine steps (Shift: coarse); [ and ]"},
+      {"Strength", "Layers.StrengthSlider", "Layers.StrengthText", "Drag, or scroll for fine steps (Shift: coarse); Shift+[ and Shift+]"},
+      {"Softness", "Layers.SoftnessSlider", "Layers.SoftnessText", "Drag, or scroll for fine steps (Shift: coarse); Ctrl+[ and Ctrl+]"},
+    };
+
+    constexpr float fLabelWidth = 48.0f;
+    constexpr float fValueWidth = 34.0f;
+    constexpr float fTrackWidth = fWidth - 20.0f - fLabelWidth - fValueWidth - 12.0f;
+
+    float fRowY = 8.0f + 20.0f;
+    for (const SliderDesc& desc : sliders)
+    {
+      Label(pCentre, desc.m_szLabel, 10.0f, fRowY, fLabelWidth, fSliderRow, Muted(), MinFontSize + 1);
+
+      plUiSlider* pSlider = PL_DEFAULT_NEW(plUiSlider);
+      pCentre->m_Children.PushBack(pSlider);
+      pSlider->m_sName = desc.m_szValue;
+      Place(pSlider, 10.0f + fLabelWidth + 6.0f, fRowY + fSliderRow * 0.5f - 4.0f, fTrackWidth, 8.0f);
+      pSlider->m_fMin = 0.0f;
+      pSlider->m_fMax = 1.0f;
+      pSlider->m_sValueBinding = desc.m_szValue;
+      pSlider->m_Color = Raised();
+      pSlider->m_FillColor = Accent();
+      pSlider->m_HandleColor = Foreground();
+      pSlider->m_vCornerRadius = plVec4(4);
+      SetToolTip(board, desc.m_szValue, desc.m_szTooltip);
+
+      plUiText* pValue = Text(pCentre, "", desc.m_szText);
+      Place(pValue, fWidth - 10.0f - fValueWidth, fRowY, fValueWidth, fSliderRow);
+      pValue->m_hFont = GetCodeFont();
+      pValue->m_uiFontSize = MinFontSize + 1;
+      pValue->m_Color = Foreground();
+      pValue->m_HAlign = plUiTextHAlign::Right;
+
+      fRowY += fSliderRow;
+    }
+
+    plUiText* pHint = Label(pCentre, "Let go of Space on a layer \xC2\xB7 Esc cancels", 6.0f, fRowY + 4.0f, fWidth - 12.0f, 13.0f, Dim(), MinFontSize);
     pHint->m_HAlign = plUiTextHAlign::Center;
-    plUiText* pHint2 = Label(pCentre, "Click keeps the ring open \xC2\xB7 Esc cancels", 6.0f, 39.0f, fWidth - 12.0f, 13.0f, Dim(), MinFontSize);
-    pHint2->m_HAlign = plUiTextHAlign::Center;
 
     cover.PushBack(plRectFloat(x, y, fWidth, fHeight));
   }
 
+  m_pRing->GetSurface()->m_PointerFilter = plMakeDelegate(&plTerrainLayerPanel::FilterRingPointer, this);
   m_pRing->SetDocument(Finish(pRoot));
+  WriteSliders(m_pRing, m_RingSliders);
   m_pPanel->SetOverlayChild(*m_pRing, plRectFloat(vCenter.x - fReach, vCenter.y - fReach, fSide, fSide), cover);
 }

@@ -74,7 +74,8 @@ struct PL_EDITORPLUGINTERRAIN_DLL plTerrainEditSettings
 /// - LMB drag applies the brush of the active tab; Ctrl inverts it (Raise and Lower, Paint and Erase, Hole and Fill),
 ///   Shift smooths while held. Ctrl+click with Flatten takes the height under the cursor as the target; otherwise the
 ///   stroke flattens to the height where it started. Alt and the other buttons stay with the camera.
-/// - [ and ] change the radius, Shift+[ and Shift+] the strength; Ctrl+wheel the radius, Shift+wheel the strength.
+/// - [ and ] change the radius, Shift+[ and Shift+] the strength, Ctrl+[ and Ctrl+] the softness; Ctrl+wheel the
+///   radius, Shift+wheel the strength.
 /// - 1 to 5 pick the brush of the Sculpt and Holes tabs; in the Paint tab 1 to 8 pick the layer panel's rows
 ///   (plTerrainLayerPanel). Q, W, E and R pick the tabs, Esc leaves.
 /// - Paint and Erase keep the weight of locked layers (SetLayerLocked()).
