@@ -5,6 +5,7 @@
 #include <EditorPluginTerrain/Dialogs/TerrainDialogs.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditContext.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditStrip.h>
+#include <EditorPluginTerrain/EditTools/TerrainEditUi.h>
 #include <EditorPluginTerrain/EditTools/TerrainLayerPanel.h>
 #include <EditorUi/Content.h>
 #include <EditorUi/Surface.h>
@@ -22,13 +23,11 @@ namespace
   constexpr float s_fPillHeight = s_fChipHeight + 2 * s_fPillPadding;
   constexpr float s_fChipGap = 2.0f;
   constexpr float s_fSeparatorWidth = 9.0f;
-  constexpr float s_fKeyHeight = 16.0f;
-  constexpr float s_fRowGap = 4.0f;
-  constexpr float s_fSliderRowHeight = 26.0f;
+  constexpr float s_fStripRowGap = 4.0f;
+  constexpr float s_fStripSliderRowHeight = 26.0f;
   constexpr float s_fSliderWidth = 120.0f;
   constexpr float s_fInfoHeight = 20.0f;
   constexpr plUInt32 s_uiChipFontSize = plEditorUi::FontSize - 1;
-  constexpr plUInt32 s_uiKeyFontSize = plEditorUi::MinFontSize;
   constexpr plUInt32 s_uiInfoFontSize = plEditorUi::FontSize - 2;
 
   struct Chip
@@ -46,50 +45,16 @@ namespace
 
   constexpr float s_fSwatchSize = 18.0f;
 
-  void Place(plUiElement* pElement, float x, float y, float fWidth, float fHeight)
-  {
-    pElement->m_vAnchorMin = pElement->m_vAnchorMax = plVec2::MakeZero();
-    pElement->m_vOffsets = plVec4(x, y, fWidth, fHeight);
-  }
-
-  float GetKeyWidth(plStringView sKey)
-  {
-    return plMath::Ceil(plEditorUi::MeasureCodeText(sKey, s_uiKeyFontSize)) + 10.0f;
-  }
-
   float GetChipWidth(const Chip& chip)
   {
     const float fLabel = chip.m_sLabel.IsEmpty() ? 0.0f : plMath::Ceil(plEditorUi::MeasureText(chip.m_sLabel, s_uiChipFontSize));
-    return 8.0f + (chip.m_bSwatch ? s_fSwatchSize + 6.0f : 0.0f) + fLabel + (chip.m_sKey.IsEmpty() ? 0.0f : 6.0f + GetKeyWidth(chip.m_sKey)) + 8.0f;
-  }
-
-  void BuildKeyCap(plUiElement* pParent, plStringView sKey, float x, float y)
-  {
-    using namespace plEditorUi;
-
-    const float fWidth = GetKeyWidth(sKey);
-
-    plUiPanel* pEdge = Panel(pParent);
-    Place(pEdge, x, y, fWidth, s_fKeyHeight);
-    pEdge->m_Color = Border();
-    pEdge->m_vCornerRadius = plVec4(3);
-
-    plUiPanel* pFace = Panel(pEdge);
-    Place(pFace, 1.0f, 1.0f, fWidth - 2.0f, s_fKeyHeight - 3.0f);
-    pFace->m_Color = Surface();
-    pFace->m_vCornerRadius = plVec4(2);
-
-    plUiText* pText = Text(pEdge, sKey);
-    Place(pText, 0.0f, 0.0f, fWidth, s_fKeyHeight - 1.0f);
-    pText->m_hFont = GetCodeFont();
-    pText->m_uiFontSize = s_uiKeyFontSize;
-    pText->m_Color = Dim();
-    pText->m_HAlign = plUiTextHAlign::Center;
+    return 8.0f + (chip.m_bSwatch ? s_fSwatchSize + 6.0f : 0.0f) + fLabel + (chip.m_sKey.IsEmpty() ? 0.0f : 6.0f + plTerrainEditUi::GetKeyCapWidth(chip.m_sKey)) + 8.0f;
   }
 
   void BuildChip(plUiElement* pParent, const Chip& chip, float x, float fWidth, plBlackboard& ref_board)
   {
     using namespace plEditorUi;
+    using plTerrainEditUi::Place;
 
     plUiButton* pButton = Button(pParent, {}, chip.m_sName);
     pButton->ClearChildren();
@@ -145,7 +110,7 @@ namespace
     }
 
     if (!chip.m_sKey.IsEmpty())
-      BuildKeyCap(pButton, chip.m_sKey, fX + 6.0f, (s_fChipHeight - s_fKeyHeight) * 0.5f);
+      plTerrainEditUi::BuildKeyCap(pButton, chip.m_sKey, fX + 6.0f, (s_fChipHeight - plTerrainEditUi::KeyHeight) * 0.5f);
 
     SetToolTip(ref_board, chip.m_sName, chip.m_sTooltip);
   }
@@ -186,35 +151,6 @@ namespace
     chip.m_bActive = bActive;
     chip.m_bSeparatorBefore = bSeparatorBefore;
     return chip;
-  }
-
-  // the radius slider is logarithmic: fine control for small brushes
-  float RadiusToSlider(float fRadius)
-  {
-    const float fMin = plTerrainEditSettings::s_fMinRadius;
-    const float fMax = plTerrainEditSettings::s_fMaxRadius;
-    return plMath::Clamp(plMath::Ln(fRadius / fMin) / plMath::Ln(fMax / fMin), 0.0f, 1.0f);
-  }
-
-  float SliderToRadius(float fValue)
-  {
-    const float fMin = plTerrainEditSettings::s_fMinRadius;
-    const float fMax = plTerrainEditSettings::s_fMaxRadius;
-    return fMin * plMath::Pow(fMax / fMin, plMath::Clamp(fValue, 0.0f, 1.0f));
-  }
-
-  plString FormatRadius(float fRadius)
-  {
-    plStringBuilder s;
-    s.SetFormat("{} m", plArgF(fRadius, fRadius < 10.0f ? 2 : 1));
-    return s;
-  }
-
-  plString FormatPercent(float fValue)
-  {
-    plStringBuilder s;
-    s.SetFormat("{} %", plMath::RoundToInt(fValue * 100.0f));
-    return s;
   }
 } // namespace
 
@@ -395,7 +331,7 @@ void plTerrainEditStrip::ReadSliders()
   if (fRadius != m_fShownRadius)
   {
     m_fShownRadius = fRadius;
-    m_pContext->SetRadius(SliderToRadius(fRadius));
+    m_pContext->SetRadius(plTerrainEditUi::SliderToRadius(fRadius));
   }
   if (fStrength != m_fShownStrength)
   {
@@ -417,21 +353,22 @@ void plTerrainEditStrip::WriteSliders()
   const plTerrainEditSettings& settings = m_pContext->GetSettings();
   auto& board = m_pContent->GetSurface()->GetBlackboard();
 
-  m_fShownRadius = RadiusToSlider(settings.m_fRadius);
+  m_fShownRadius = plTerrainEditUi::RadiusToSlider(settings.m_fRadius);
   m_fShownStrength = settings.m_fStrength;
   m_fShownFalloff = settings.m_fFalloff;
 
   board.SetEntryValue("Terrain.RadiusSlider", m_fShownRadius);
   board.SetEntryValue("Terrain.StrengthSlider", m_fShownStrength);
   board.SetEntryValue("Terrain.FalloffSlider", m_fShownFalloff);
-  board.SetEntryValue("Terrain.RadiusText", FormatRadius(settings.m_fRadius));
-  board.SetEntryValue("Terrain.StrengthText", FormatPercent(settings.m_fStrength));
-  board.SetEntryValue("Terrain.FalloffText", FormatPercent(settings.m_fFalloff));
+  board.SetEntryValue("Terrain.RadiusText", plTerrainEditUi::FormatRadius(settings.m_fRadius));
+  board.SetEntryValue("Terrain.StrengthText", plTerrainEditUi::FormatPercent(settings.m_fStrength));
+  board.SetEntryValue("Terrain.FalloffText", plTerrainEditUi::FormatPercent(settings.m_fFalloff));
 }
 
 void plTerrainEditStrip::Rebuild()
 {
   using namespace plEditorUi;
+  using plTerrainEditUi::Place;
 
   if (m_pContent == nullptr || !m_pContent->IsReady() || !m_pContext->IsEditing())
     return;
@@ -557,10 +494,10 @@ void plTerrainEditStrip::Rebuild()
   const plString& sInfo = m_pContext->GetInfoText();
   const float fInfoWidth = sInfo.IsEmpty() ? 0.0f : plMath::Min(plMath::Ceil(MeasureCodeText(sInfo, s_uiInfoFontSize)) + 16.0f, fAvailable);
 
-  const float fChipsHeight = rows.GetCount() * s_fPillHeight + (rows.GetCount() - 1) * s_fRowGap;
-  const float fSlidersY = fChipsHeight + s_fRowGap;
-  const float fSlidersHeight = uiSliderRows * s_fSliderRowHeight;
-  const float fInfoY = bSliders ? fSlidersY + fSlidersHeight + s_fRowGap : fSlidersY;
+  const float fChipsHeight = rows.GetCount() * s_fPillHeight + (rows.GetCount() - 1) * s_fStripRowGap;
+  const float fSlidersY = fChipsHeight + s_fStripRowGap;
+  const float fSlidersHeight = uiSliderRows * s_fStripSliderRowHeight;
+  const float fInfoY = bSliders ? fSlidersY + fSlidersHeight + s_fStripRowGap : fSlidersY;
 
   float fWidth = plMath::Max(fSlidersWidth, fInfoWidth);
   for (const Row& row : rows)
@@ -575,7 +512,7 @@ void plTerrainEditStrip::Rebuild()
   for (plUInt32 r = 0; r < rows.GetCount(); ++r)
   {
     const Row& row = rows[r];
-    const float fRowY = r * (s_fPillHeight + s_fRowGap);
+    const float fRowY = r * (s_fPillHeight + s_fStripRowGap);
 
     plUiPanel* pPill = Panel(pRoot);
     Place(pPill, 0.0f, fRowY, row.m_fWidth, s_fPillHeight);
@@ -636,17 +573,17 @@ void plTerrainEditStrip::Rebuild()
   {
     const SliderDesc& desc = sliders[k];
     const float sx = 8.0f + (k % uiSlidersPerRow) * (fSliderBlock + fSliderGap);
-    const float sy = (k / uiSlidersPerRow) * s_fSliderRowHeight;
+    const float sy = (k / uiSlidersPerRow) * s_fStripSliderRowHeight;
 
     plUiText* pLabel = Text(pSliders, desc.m_szLabel);
-    Place(pLabel, sx, sy, fLabelWidth, s_fSliderRowHeight);
+    Place(pLabel, sx, sy, fLabelWidth, s_fStripSliderRowHeight);
     pLabel->m_uiFontSize = s_uiChipFontSize;
     pLabel->m_Color = Muted();
 
     plUiSlider* pSlider = PL_DEFAULT_NEW(plUiSlider);
     pSliders->m_Children.PushBack(pSlider);
     pSlider->m_sName = desc.m_szValue;
-    Place(pSlider, sx + fLabelWidth, sy + s_fSliderRowHeight * 0.5f - 4.0f, s_fSliderWidth, 8.0f);
+    Place(pSlider, sx + fLabelWidth, sy + s_fStripSliderRowHeight * 0.5f - 4.0f, s_fSliderWidth, 8.0f);
     pSlider->m_fMin = 0.0f;
     pSlider->m_fMax = 1.0f;
     pSlider->m_sValueBinding = desc.m_szValue;
@@ -657,7 +594,7 @@ void plTerrainEditStrip::Rebuild()
     SetToolTip(board, desc.m_szValue, desc.m_szTooltip);
 
     plUiText* pValue = Text(pSliders, "", desc.m_szText);
-    Place(pValue, sx + fLabelWidth + s_fSliderWidth + 6.0f, sy, fValueWidth, s_fSliderRowHeight);
+    Place(pValue, sx + fLabelWidth + s_fSliderWidth + 6.0f, sy, fValueWidth, s_fStripSliderRowHeight);
     pValue->m_hFont = GetCodeFont();
     pValue->m_uiFontSize = s_uiInfoFontSize;
     pValue->m_Color = Foreground();

@@ -3,6 +3,7 @@
 #include <EditorFramework/DocumentWindow/EngineViewWidget.h>
 #include <EditorFramework/EngineShell/EngineViewPanel.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditContext.h>
+#include <EditorPluginTerrain/EditTools/TerrainEditUi.h>
 #include <EditorPluginTerrain/EditTools/TerrainLayerPanel.h>
 #include <EditorUi/Content.h>
 #include <EditorUi/Surface.h>
@@ -19,27 +20,22 @@ namespace
   constexpr float s_fHeaderHeight = 30.0f;
   constexpr float s_fRowsPadding = 6.0f;
   constexpr float s_fRowHeight = 52.0f;
-  constexpr float s_fRowGap = 2.0f;
+  constexpr float s_fPanelRowGap = 2.0f;
   constexpr float s_fRowPadding = 6.0f;
   constexpr float s_fKeyColumn = 18.0f;
   constexpr float s_fThumbSize = 40.0f;
   constexpr float s_fLockSize = 24.0f;
   constexpr float s_fColumnGap = 8.0f;
   constexpr float s_fBaseGap = 4.0f;
-  constexpr float s_fSliderRowHeight = 28.0f;
+  constexpr float s_fPanelSliderRowHeight = 28.0f;
   constexpr float s_fNoteHeight = 40.0f;
-  constexpr float s_fKeyHeight = 16.0f;
   constexpr plUInt32 s_uiKeyRows = 8;
 
   constexpr float s_fCardWidth = 180.0f;
   constexpr float s_fCardLineHeight = 18.0f;
   constexpr float s_fCardOffset = 18.0f;
 
-  void Place(plUiElement* pElement, float x, float y, float fWidth, float fHeight)
-  {
-    pElement->m_vAnchorMin = pElement->m_vAnchorMax = plVec2::MakeZero();
-    pElement->m_vOffsets = plVec4(x, y, fWidth, fHeight);
-  }
+  using plTerrainEditUi::Place;
 
   plUiText* Label(plUiElement* pParent, plStringView sText, float x, float y, float fWidth, float fHeight, plColorGammaUB color, plUInt32 uiFontSize)
   {
@@ -51,28 +47,10 @@ namespace
     return pText;
   }
 
-  void BuildKeyCap(plUiElement* pParent, plStringView sKey, float x, float y)
+  /// A row's key, centred in the rows' key column.
+  void BuildRowKeyCap(plUiElement* pParent, plStringView sKey, float x, float y)
   {
-    using namespace plEditorUi;
-
-    const float fWidth = plMath::Ceil(MeasureCodeText(sKey, MinFontSize)) + 8.0f;
-
-    plUiPanel* pEdge = Panel(pParent);
-    Place(pEdge, x + (s_fKeyColumn - fWidth) * 0.5f, y, fWidth, s_fKeyHeight);
-    pEdge->m_Color = Border();
-    pEdge->m_vCornerRadius = plVec4(3);
-
-    plUiPanel* pFace = Panel(pEdge);
-    Place(pFace, 1.0f, 1.0f, fWidth - 2.0f, s_fKeyHeight - 3.0f);
-    pFace->m_Color = Surface();
-    pFace->m_vCornerRadius = plVec4(2);
-
-    plUiText* pText = Text(pEdge, sKey);
-    Place(pText, 0.0f, 0.0f, fWidth, s_fKeyHeight - 1.0f);
-    pText->m_hFont = GetCodeFont();
-    pText->m_uiFontSize = MinFontSize;
-    pText->m_Color = Dim();
-    pText->m_HAlign = plUiTextHAlign::Center;
+    plTerrainEditUi::BuildKeyCap(pParent, sKey, x + (s_fKeyColumn - plTerrainEditUi::GetKeyCapWidth(sKey)) * 0.5f, y);
   }
 
   /// The layer's texture over its colour: the colour shows while the image loads, and for layers without one.
@@ -129,41 +107,12 @@ namespace
     }
   };
 
-  // the radius slider is logarithmic: fine control for small brushes
-  float RadiusToSlider(float fRadius)
-  {
-    const float fMin = plTerrainEditSettings::s_fMinRadius;
-    const float fMax = plTerrainEditSettings::s_fMaxRadius;
-    return plMath::Clamp(plMath::Ln(fRadius / fMin) / plMath::Ln(fMax / fMin), 0.0f, 1.0f);
-  }
-
-  float SliderToRadius(float fValue)
-  {
-    const float fMin = plTerrainEditSettings::s_fMinRadius;
-    const float fMax = plTerrainEditSettings::s_fMaxRadius;
-    return fMin * plMath::Pow(fMax / fMin, plMath::Clamp(fValue, 0.0f, 1.0f));
-  }
-
-  plString FormatRadius(float fRadius)
-  {
-    plStringBuilder s;
-    s.SetFormat("{} m", plArgF(fRadius, fRadius < 10.0f ? 1 : 0));
-    return s;
-  }
-
-  plString FormatPercent(float fValue)
-  {
-    plStringBuilder s;
-    s.SetFormat("{} %", plMath::RoundToInt(fValue * 100.0f));
-    return s;
-  }
-
   /// "4 %" for a share, "<1 %" for a trace of a layer, so painted layers never read as 0 %.
   plString FormatShare(float fShare)
   {
     if (fShare > 0.0f && fShare < 0.005f)
       return "<1 %";
-    return FormatPercent(fShare);
+    return plTerrainEditUi::FormatPercent(fShare);
   }
 
   bool ParseIndex(plStringView sElement, plStringView sPrefix, plUInt8& out_uiIndex)
@@ -372,7 +321,7 @@ void plTerrainLayerPanel::ReadSliders(plEditorUiContent* pContent, ShownSliders&
   if (fRadius != ref_shown.m_fRadius)
   {
     ref_shown.m_fRadius = fRadius;
-    m_pContext->SetRadius(SliderToRadius(fRadius));
+    m_pContext->SetRadius(plTerrainEditUi::SliderToRadius(fRadius));
   }
   if (fStrength != ref_shown.m_fStrength)
   {
@@ -394,16 +343,16 @@ void plTerrainLayerPanel::WriteSliders(plEditorUiContent* pContent, ShownSliders
   const plTerrainEditSettings& settings = m_pContext->GetSettings();
   auto& board = pContent->GetSurface()->GetBlackboard();
 
-  ref_shown.m_fRadius = RadiusToSlider(settings.m_fRadius);
+  ref_shown.m_fRadius = plTerrainEditUi::RadiusToSlider(settings.m_fRadius);
   ref_shown.m_fStrength = settings.m_fStrength;
   ref_shown.m_fFalloff = settings.m_fFalloff;
 
   board.SetEntryValue("Layers.RadiusSlider", ref_shown.m_fRadius);
   board.SetEntryValue("Layers.StrengthSlider", ref_shown.m_fStrength);
   board.SetEntryValue("Layers.SoftnessSlider", ref_shown.m_fFalloff);
-  board.SetEntryValue("Layers.RadiusText", FormatRadius(settings.m_fRadius));
-  board.SetEntryValue("Layers.StrengthText", FormatPercent(settings.m_fStrength));
-  board.SetEntryValue("Layers.SoftnessText", FormatPercent(settings.m_fFalloff));
+  board.SetEntryValue("Layers.RadiusText", plTerrainEditUi::FormatRadius(settings.m_fRadius));
+  board.SetEntryValue("Layers.StrengthText", plTerrainEditUi::FormatPercent(settings.m_fStrength));
+  board.SetEntryValue("Layers.SoftnessText", plTerrainEditUi::FormatPercent(settings.m_fFalloff));
 }
 
 bool plTerrainLayerPanel::FilterRingPointer(const plEditorUiPointerEvent& e)
@@ -481,9 +430,9 @@ void plTerrainLayerPanel::Rebuild()
   m_pContext->GetPanelLayers(layers);
 
   // as many rows as fit above the brush sliders; the base row always shows
-  const float fBrushHeight = 1.0f + s_fHeaderHeight + 3 * s_fSliderRowHeight + s_fNoteHeight;
+  const float fBrushHeight = 1.0f + s_fHeaderHeight + 3 * s_fPanelSliderRowHeight + s_fNoteHeight;
   const float fRowsSpace = vView.y - s_fHeaderHeight - 2.0f * s_fRowsPadding - fBrushHeight - s_fBaseGap - s_fRowHeight;
-  const plUInt32 uiFit = static_cast<plUInt32>(plMath::Max(0.0f, (fRowsSpace + s_fRowGap) / (s_fRowHeight + s_fRowGap)));
+  const plUInt32 uiFit = static_cast<plUInt32>(plMath::Max(0.0f, (fRowsSpace + s_fPanelRowGap) / (s_fRowHeight + s_fPanelRowGap)));
   const plUInt32 uiShown = plMath::Min(uiFit, layers.GetCount());
 
   plUiPanel* pRoot = Panel();
@@ -566,7 +515,7 @@ void plTerrainLayerPanel::Rebuild()
     {
       plStringBuilder sKey;
       sKey.SetFormat("{}", uiKey);
-      BuildKeyCap(pRow, sKey, s_fRowPadding, (s_fRowHeight - s_fKeyHeight) * 0.5f);
+      BuildRowKeyCap(pRow, sKey, s_fRowPadding, (s_fRowHeight - plTerrainEditUi::KeyHeight) * 0.5f);
     }
 
     BuildThumbnail(pRow, info, s_fRowPadding + s_fKeyColumn + s_fColumnGap, (s_fRowHeight - s_fThumbSize) * 0.5f, s_fThumbSize, board, sThumb);
@@ -615,7 +564,7 @@ void plTerrainLayerPanel::Rebuild()
   for (plUInt32 i = 0; i < uiShown; ++i)
   {
     buildRow(layers[i], i < s_uiKeyRows ? i + 1 : 0, y, false);
-    y += s_fRowHeight + s_fRowGap;
+    y += s_fRowHeight + s_fPanelRowGap;
   }
 
   if (uiShown < layers.GetCount())
@@ -666,12 +615,12 @@ void plTerrainLayerPanel::Rebuild()
 
     for (const SliderDesc& desc : sliders)
     {
-      Label(pRoot, desc.m_szLabel, 12.0f, y, fLabelWidth, s_fSliderRowHeight, Muted(), FontSize - 1);
+      Label(pRoot, desc.m_szLabel, 12.0f, y, fLabelWidth, s_fPanelSliderRowHeight, Muted(), FontSize - 1);
 
       plUiSlider* pSlider = PL_DEFAULT_NEW(plUiSlider);
       pRoot->m_Children.PushBack(pSlider);
       pSlider->m_sName = desc.m_szValue;
-      Place(pSlider, 12.0f + fLabelWidth + 8.0f, y + s_fSliderRowHeight * 0.5f - 4.0f, fSliderWidth, 8.0f);
+      Place(pSlider, 12.0f + fLabelWidth + 8.0f, y + s_fPanelSliderRowHeight * 0.5f - 4.0f, fSliderWidth, 8.0f);
       pSlider->m_fMin = 0.0f;
       pSlider->m_fMax = 1.0f;
       pSlider->m_sValueBinding = desc.m_szValue;
@@ -682,13 +631,13 @@ void plTerrainLayerPanel::Rebuild()
       SetToolTip(board, desc.m_szValue, desc.m_szTooltip);
 
       plUiText* pValue = Text(pRoot, "", desc.m_szText);
-      Place(pValue, fWidth - 12.0f - fValueWidth, y, fValueWidth, s_fSliderRowHeight);
+      Place(pValue, fWidth - 12.0f - fValueWidth, y, fValueWidth, s_fPanelSliderRowHeight);
       pValue->m_hFont = GetCodeFont();
       pValue->m_uiFontSize = FontSize - 2;
       pValue->m_Color = Foreground();
       pValue->m_HAlign = plUiTextHAlign::Right;
 
-      y += s_fSliderRowHeight;
+      y += s_fPanelSliderRowHeight;
     }
 
     plUiText* pNote = Label(pRoot, "Click a row or press 1 to 8 to paint with it. A locked layer keeps its weight while you paint others.", 12.0f, y + 4.0f, fWidth - 24.0f, s_fNoteHeight - 8.0f, Dim(), FontSize - 2);
@@ -808,7 +757,7 @@ void plTerrainLayerPanel::RebuildCard()
 
       Label(pRoot, info.m_sName, 24.0f, y, s_fCardWidth - 24.0f - 48.0f, s_fCardLineHeight, Foreground(), FontSize - 2);
 
-      plUiText* pPercent = Label(pRoot, FormatPercent(shares[i]), s_fCardWidth - 8.0f - 40.0f, y, 40.0f, s_fCardLineHeight, Muted(), FontSize - 2);
+      plUiText* pPercent = Label(pRoot, plTerrainEditUi::FormatPercent(shares[i]), s_fCardWidth - 8.0f - 40.0f, y, 40.0f, s_fCardLineHeight, Muted(), FontSize - 2);
       pPercent->m_hFont = GetCodeFont();
       pPercent->m_HAlign = plUiTextHAlign::Right;
 
@@ -1109,9 +1058,7 @@ void plTerrainLayerPanel::RebuildLegend()
         x += 8.0f;
       }
 
-      const float fKey = plMath::Ceil(MeasureCodeText(entry.m_Keys[k], MinFontSize)) + 8.0f;
-      BuildKeyCap(pRoot, entry.m_Keys[k], x + (fKey - s_fKeyColumn) * 0.5f, (fHeight - s_fKeyHeight) * 0.5f);
-      x += fKey;
+      x += plTerrainEditUi::BuildKeyCap(pRoot, entry.m_Keys[k], x, (fHeight - plTerrainEditUi::KeyHeight) * 0.5f);
     }
 
     const float fLabel = plMath::Ceil(MeasureText(entry.m_szLabel, uiFontSize)) + 2.0f;
