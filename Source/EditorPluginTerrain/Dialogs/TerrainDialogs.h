@@ -1,6 +1,9 @@
 #pragma once
 
 #include <EditorPluginTerrain/EditorPluginTerrainDLL.h>
+#include <Foundation/Math/Vec3.h>
+#include <Foundation/Strings/String.h>
+#include <Foundation/Types/ArrayPtr.h>
 #include <Foundation/Types/Status.h>
 
 class plGameObjectDocument;
@@ -39,6 +42,24 @@ public:
   {
     plString m_sFile; ///< .r16 / .raw (16 bit, over the heights' range) or .dds (32-bit float metres)
   };
+
+  /// One heightfield tile to create: an object named Tile_<x>_<y> at the position, with a heightfield component.
+  struct TileDesc
+  {
+    plInt32 m_iX = 0; ///< on the grid of tile size; the partition cell in partition mode
+    plInt32 m_iY = 0;
+    plVec3 m_vPosition = plVec3::MakeZero();
+    plUInt32 m_uiCells = 256;
+    float m_fSize = 128.0f;
+    plString m_sHeightImage; ///< empty: flat until its first edit
+    float m_fHeightScale = 1.0f;
+    plString m_sMaterial; ///< empty: the package's HeightfieldTerrain material
+    plUInt8 m_uiBaseLayer = 0;
+    bool m_bEnableCollider = true;
+  };
+
+  /// Adds the tile objects inside the caller's transaction. In partition mode each goes to its grid cell, created if needed.
+  static plStatus CreateTiles(plGameObjectDocument* pDocument, plArrayPtr<const TileDesc> tiles);
 
   static void NewTerrain(plGameObjectDocument* pDocument);
   static void ImportHeightmap(plGameObjectDocument* pDocument);

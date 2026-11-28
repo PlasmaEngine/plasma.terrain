@@ -21,6 +21,7 @@ private:
   void NewTerrain(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
   void Import(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
   void Export(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
+  void AddTile(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
 };
 
 // clang-format off
@@ -127,6 +128,14 @@ void plMcpTerrainTool::GetSupportedTools(plDynamicArray<plMcpToolDesc>& out_tool
     d.m_sDescription = "Stitches the heightfields on the grid of the first one into one heightmap: .r16 (16 bit over the heights' range, reported) or .dds (32-bit float metres).";
     d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,"file":{"type":"string","description":"Absolute path"}},"required":["document","file"]})";
   }
+  {
+    plMcpToolDesc& d = out_tools.ExpandAndGetRef();
+    d.m_sName = "terrain_add_tile";
+    d.m_sDescription = "Extends the terrain by one tile at grid slot x, y (tiles from the world origin: the tile spans x*size to (x+1)*size), which must be free "
+                       "and beside an existing tile. The new tile is made like its neighbour (cells, size, material, base layer, collision, height scale) and its "
+                       "heights continue the neighbours' edges, so the shared edge matches. Starts the Terrain mode. One undo step.";
+    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,"x":{"type":"number"},"y":{"type":"number"}},"required":["document","x","y"]})";
+  }
 }
 
 void plMcpTerrainTool::Execute(plStringView sToolName, const plVariantDictionary& arguments, plMcpToolResult& out_result)
@@ -148,6 +157,8 @@ void plMcpTerrainTool::Execute(plStringView sToolName, const plVariantDictionary
     Import(pDocument, arguments, out_result);
   else if (sToolName == "terrain_export")
     Export(pDocument, arguments, out_result);
+  else if (sToolName == "terrain_add_tile")
+    AddTile(pDocument, arguments, out_result);
   else
     out_result.SetError("Unknown terrain tool.");
 }
@@ -225,6 +236,32 @@ void plMcpTerrainTool::Stroke(plGameObjectDocument* pDocument, const plVariantDi
     out_result.m_sText.Append(c);
   }
   out_result.m_sText.Append("\"}");
+}
+
+void plMcpTerrainTool::AddTile(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)
+{
+  if (args.GetValue("x") == nullptr || args.GetValue("y") == nullptr)
+  {
+    out_result.SetError("'x' and 'y' name the grid slot of the new tile.");
+    return;
+  }
+
+  plTerrainEditContext* pContext = GetContext(pDocument, out_result);
+  if (pContext == nullptr)
+    return;
+
+  const plInt32 iX = static_cast<plInt32>(plMath::Floor(GetNumber(args, "x", 0.0)));
+  const plInt32 iY = static_cast<plInt32>(plMath::Floor(GetNumber(args, "y", 0.0)));
+  const plUInt32 uiBefore = pContext->GetTargetCount();
+
+  const plStatus status = pContext->AddTile(iX, iY);
+  if (status.Failed())
+  {
+    out_result.SetError(status.m_sMessage);
+    return;
+  }
+
+  out_result.m_sText.SetFormat(R"({"added":[{},{}],"tilesBefore":{},"tilesAfter":{}})", iX, iY, uiBefore, pContext->GetTargetCount());
 }
 
 void plMcpTerrainTool::Sample(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)

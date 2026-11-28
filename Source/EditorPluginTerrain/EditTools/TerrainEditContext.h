@@ -10,6 +10,8 @@ class plGameObjectDocument;
 class plDocumentObjectManager;
 class plSelectionManager;
 class plTerrainEditContext;
+class plObjectAccessorBase;
+class plPartitionEditing;
 struct plDocumentObjectStructureEvent;
 struct plDocumentObjectPropertyEvent;
 struct plSelectionManagerEvent;
@@ -29,6 +31,7 @@ struct plTerrainEditTab
     Sculpt,
     Paint,
     Holes,
+    Tiles,
   };
 };
 
@@ -67,7 +70,8 @@ struct PL_EDITORPLUGINTERRAIN_DLL plTerrainEditSettings
 ///   Shift smooths while held. Ctrl+click with Flatten takes the height under the cursor as the target; otherwise the
 ///   stroke flattens to the height where it started. Alt and the other buttons stay with the camera.
 /// - [ and ] change the radius, Shift+[ and Shift+] the strength; Ctrl+wheel the radius, Shift+wheel the strength.
-/// - 1 to 5 pick the brush of the tab, Q, W and E the tabs, Esc leaves.
+/// - 1 to 5 pick the brush of the tab, Q, W, E and R the tabs, Esc leaves.
+/// - The Tiles tab (R) outlines the free grid slot under the cursor beside the tiles; a click adds a tile there (AddTile()).
 ///
 /// While a stroke runs, each tile it touches is previewed in the engine process (plTerrainTilePreviewMsg) at most every
 /// 33 ms. The end of the stroke is one undo step over every tile (plTerrainTileEditCommand); nothing is written to disk
@@ -100,6 +104,11 @@ public:
   void ClearFlattenTarget();
   bool HasFlattenTarget() const { return m_bHasFlattenTarget; }
   float GetFlattenTarget() const { return m_fFlattenTarget; }
+
+  /// Adds a tile at the grid slot (in tiles from the world origin) beside the others, made like a neighbouring tile: the
+  /// same size, cells, material, base layer, collision and height scale, with heights that continue the neighbours'
+  /// edges, so the shared edge matches exactly. One undo step.
+  plStatus AddTile(plInt32 iX, plInt32 iY);
 
   plUInt32 GetTargetCount() const { return m_Targets.GetCount(); }
   plUInt32 GetEditableCount() const;
@@ -178,6 +187,12 @@ private:
   plTerrainBrushStamp MakeStamp(const plVec2& vCenter, plTerrainBrushOp::Enum op) const;
   Hit Raycast(const plVec2& vView) const;
 
+  // tiles
+  bool FindTileSlot(const plVec2& vView, plInt32& out_iX, plInt32& out_iY) const;
+  bool IsSlotFree(plInt32 iX, plInt32 iY) const;
+  const Target* GetReferenceTarget() const;
+  bool CommitTarget(Target& ref_target, plObjectAccessorBase* pAccessor, plPartitionEditing* pPartition);
+
   // strokes
   void BeginStroke(const Hit& hit, plTerrainBrushOp::Enum op);
   void ContinueStroke(const Hit& hit);
@@ -209,6 +224,7 @@ private:
   plUInt32 m_uiLoadedLayers = 0;
   bool m_bDirty = false;
   bool m_bOwnEdit = false;
+  bool m_bTargetAll = false; ///< Refresh() takes every heightfield in view, whatever is selected (AddTile())
   plString m_sInfo;
 
   bool m_bHasFlattenTarget = false;
@@ -234,6 +250,10 @@ private:
   plEngineGizmoHandle m_hBrushInner;
   plEngineGizmoHandle m_hBrushOff; ///< the parts of the ring over no terrain (an unloaded cell, a gap)
   bool m_bBrushOffTerrain = false;
+  plEngineGizmoHandle m_hSlot; ///< the Tiles tab: the free slot under the cursor
+  bool m_bSlotValid = false;
+  plInt32 m_iSlotX = 0;
+  plInt32 m_iSlotY = 0;
 
   plEventSubscriptionID m_StructureSubscription = 0;
   plEventSubscriptionID m_PropertySubscription = 0;

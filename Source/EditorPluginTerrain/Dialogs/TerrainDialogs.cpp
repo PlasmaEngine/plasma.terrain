@@ -137,17 +137,7 @@ namespace
     return AddCommand(pDocument, pPartition, cell, cmd);
   }
 
-  /// What a new tile is made with.
-  struct NewTile
-  {
-    plInt32 m_iX = 0;
-    plInt32 m_iY = 0;
-    plVec3 m_vPosition = plVec3::MakeZero();
-    plUInt32 m_uiCells = 256;
-    float m_fSize = 128.0f;
-    plString m_sHeightImage; ///< empty: flat until its first edit
-    float m_fHeightScale = 1.0f;
-  };
+  using NewTile = plTerrainDialogs::TileDesc;
 
   plString TileName(plInt32 iX, plInt32 iY)
   {
@@ -177,7 +167,7 @@ namespace
   {
     plScene2Document* pScene2 = plDynamicCast<plScene2Document*>(pDocument);
     plPartitionEditing* pPartition = GetPartition(pDocument);
-    const plString sMaterial = GetDefaultMaterial();
+    const plString sDefaultMaterial = GetDefaultMaterial();
 
     for (const NewTile& tile : tiles)
     {
@@ -213,7 +203,11 @@ namespace
       PL_SUCCEED_OR_RETURN(SetProperty(pDocument, pPartition, cell, component, "Resolution", static_cast<plInt64>(tile.m_uiCells)));
       PL_SUCCEED_OR_RETURN(SetProperty(pDocument, pPartition, cell, component, "Size", tile.m_fSize));
       PL_SUCCEED_OR_RETURN(SetProperty(pDocument, pPartition, cell, component, "HeightScale", tile.m_fHeightScale));
-      PL_SUCCEED_OR_RETURN(SetProperty(pDocument, pPartition, cell, component, "Material", sMaterial));
+      PL_SUCCEED_OR_RETURN(SetProperty(pDocument, pPartition, cell, component, "Material", tile.m_sMaterial.IsEmpty() ? sDefaultMaterial : tile.m_sMaterial));
+      if (tile.m_uiBaseLayer != 0)
+        PL_SUCCEED_OR_RETURN(SetProperty(pDocument, pPartition, cell, component, "BaseMaterialIndex", static_cast<plInt32>(tile.m_uiBaseLayer)));
+      if (!tile.m_bEnableCollider)
+        PL_SUCCEED_OR_RETURN(SetProperty(pDocument, pPartition, cell, component, "EnableCollider", false));
 
       if (!tile.m_sHeightImage.IsEmpty())
       {
@@ -395,6 +389,11 @@ namespace
     pDocument->ShowDocumentStatus(sReport.GetView());
   }
 } // namespace
+
+plStatus plTerrainDialogs::CreateTiles(plGameObjectDocument* pDocument, plArrayPtr<const TileDesc> tiles)
+{
+  return CreateTileObjects(pDocument, tiles);
+}
 
 float plTerrainDialogs::GetPartitionCellSize(plGameObjectDocument* pDocument)
 {

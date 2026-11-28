@@ -265,6 +265,8 @@ void plTerrainEditStrip::ActivateChip(plStringView sChip)
     m_pContext->SetTab(plTerrainEditTab::Paint);
   else if (sChip == "Strip.Holes")
     m_pContext->SetTab(plTerrainEditTab::Holes);
+  else if (sChip == "Strip.Tiles")
+    m_pContext->SetTab(plTerrainEditTab::Tiles);
   else if (sChip == "Strip.Raise")
     m_pContext->SetOp(plTerrainBrushOp::Raise);
   else if (sChip == "Strip.Lower")
@@ -410,6 +412,7 @@ void plTerrainEditStrip::Rebuild()
   AddChip(chips, "Sculpt", "Sculpt", "Q", "Shape the ground (Q)", s.m_Tab == plTerrainEditTab::Sculpt);
   AddChip(chips, "Paint", "Paint", "W", "Paint the terrain material's layers (W)", s.m_Tab == plTerrainEditTab::Paint);
   AddChip(chips, "Holes", "Holes", "E", "Cut holes through the ground and its collision (E)", s.m_Tab == plTerrainEditTab::Holes);
+  AddChip(chips, "Tiles", "Tiles", "R", "Extend the terrain (R): click a free square beside it to add a tile like its neighbour", s.m_Tab == plTerrainEditTab::Tiles);
 
   if (s.m_Tab == plTerrainEditTab::Sculpt)
   {
@@ -459,7 +462,7 @@ void plTerrainEditStrip::Rebuild()
       AddChip(chips, sName, sLabel, {}, sTip, layers[i] == s.m_uiLayer, i == 0);
     }
   }
-  else
+  else if (s.m_Tab == plTerrainEditTab::Holes)
   {
     AddChip(chips, "Cut", "Cut", "1", "Cut a hole (1): no ground and no collision; Ctrl fills", s.m_HoleOp == plTerrainBrushOp::Hole, true);
     AddChip(chips, "Fill", "Fill", "2", "Close holes (2), bringing their layers back; Ctrl cuts", s.m_HoleOp == plTerrainBrushOp::FillHole);

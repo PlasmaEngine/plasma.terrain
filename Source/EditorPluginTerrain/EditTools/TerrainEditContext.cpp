@@ -6,6 +6,7 @@
 #include <EditorPluginScene/Scene/Scene2Document.h>
 #include <EditorPluginScene/WorldStreaming/PartitionEditing.h>
 #include <EditorPluginTerrain/Commands/TerrainTileEditCommand.h>
+#include <EditorPluginTerrain/Dialogs/TerrainDialogs.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditContext.h>
 #include <EditorUi/Widgets.h>
 #include <Foundation/IO/MemoryStream.h>
@@ -134,7 +135,7 @@ plTerrainBrushOp::Enum plTerrainEditSettings::GetOp() const
 
 void plTerrainEditSettings::Load()
 {
-  m_Tab = static_cast<plTerrainEditTab::Enum>(plMath::Clamp(IntSetting("TerrainEdit.Tab", 0), 0, 2));
+  m_Tab = static_cast<plTerrainEditTab::Enum>(plMath::Clamp(IntSetting("TerrainEdit.Tab", 0), 0, static_cast<plInt32>(plTerrainEditTab::Tiles)));
 
   const plInt32 iSculpt = IntSetting("TerrainEdit.SculptOp", plTerrainBrushOp::Raise);
   m_SculptOp = (iSculpt >= plTerrainBrushOp::Raise && iSculpt <= plTerrainBrushOp::Noise) ? static_cast<plTerrainBrushOp::Enum>(iSculpt) : plTerrainBrushOp::Raise;
@@ -172,6 +173,7 @@ plTerrainEditContext::plTerrainEditContext()
   m_hBrush.ConfigureHandle(this, plEngineGizmoHandleType::CustomLines, plColor::White, lineFlags);
   m_hBrushInner.ConfigureHandle(this, plEngineGizmoHandleType::CustomLines, plColor::White, lineFlags);
   m_hBrushOff.ConfigureHandle(this, plEngineGizmoHandleType::CustomLines, plColorScheme::LightUI(plColorScheme::Red), lineFlags);
+  m_hSlot.ConfigureHandle(this, plEngineGizmoHandleType::CustomLines, plColorScheme::LightUI(plColorScheme::Green), lineFlags);
 
   m_Settings.Load();
 
@@ -395,15 +397,18 @@ void plTerrainEditContext::Refresh()
   }
 
   plHybridArray<const plDocumentObject*, 64> components;
-  for (const plDocumentObject* pSelected : m_pSelectionManager->GetSelection())
+  if (!m_bTargetAll)
   {
-    // a selected component stands for its object
-    const plDocumentObject* pGameObject = pSelected->GetType()->IsDerivedFrom<plComponent>() ? pSelected->GetParent() : pSelected;
-    if (pGameObject != nullptr)
-      CollectComponents(pGameObject, components);
+    for (const plDocumentObject* pSelected : m_pSelectionManager->GetSelection())
+    {
+      // a selected component stands for its object
+      const plDocumentObject* pGameObject = pSelected->GetType()->IsDerivedFrom<plComponent>() ? pSelected->GetParent() : pSelected;
+      if (pGameObject != nullptr)
+        CollectComponents(pGameObject, components);
+    }
   }
 
-  // nothing selected: every heightfield in view
+  // no heightfield selected (nothing, or a camera, a light, the ground): every heightfield in view
   if (components.IsEmpty())
   {
     for (const plDocumentObjectManager* pManager : managers)
@@ -768,40 +773,7 @@ void plTerrainEditContext::EndStroke(bool bCancel)
     if (target.m_StrokeRect.IsEmpty())
       continue;
 
-    plTerrainTileStore::Tile& tile = *target.m_pTile;
-
-    // a tile that reads other files moves to its own ones, in this undo step
-    if (const plDocumentObject* pComponent = (pPartition != nullptr ? pPartition->FindObject(target.m_Component) : m_pDocument->GetObjectManager()->GetObject(target.m_Component)))
-    {
-      const plStatus adopted = plTerrainTileStore::GetSingleton()->Adopt(tile, pAccessor, pComponent);
-      if (adopted.Failed())
-        plLog::Error("Terrain tile '{}' keeps its files: {}", target.m_sName, adopted.m_sMessage);
-    }
-
-    plTerrainTileEditCommand cmd;
-    cmd.m_Component = target.m_Component;
-    {
-      plTerrainTileRegion before;
-      before.Capture(target.m_Before, target.m_StrokeRect, tile.m_uiBaseLayer);
-      plMemoryStreamContainerWrapperStorage<plDataBuffer> storage(&cmd.m_Before);
-      plMemoryStreamWriter writer(&storage);
-      before.Write(writer);
-    }
-    {
-      plTerrainTileRegion after;
-      after.Capture(tile.m_Data, target.m_StrokeRect, tile.m_uiBaseLayer);
-      plMemoryStreamContainerWrapperStorage<plDataBuffer> storage(&cmd.m_After);
-      plMemoryStreamWriter writer(&storage);
-      after.Write(writer);
-    }
-    target.m_Before = plTerrainTileData();
-
-    // in a partitioned scene each tile's part goes to its cell's history; the parts are one linked undo step
-    const plStatus added = (pPartition != nullptr && target.m_Cell.IsValid()) ? pPartition->AddCommandToCell(target.m_Cell, cmd) : m_pDocument->GetCommandHistory()->AddCommand(cmd);
-    if (added.Failed())
-      plLog::Error("Terrain edit of '{}' could not be stored: {}", target.m_sName, added.m_sMessage);
-    else
-      bAny = true;
+    bAny |= CommitTarget(target, pAccessor, pPartition);
   }
 
   if (bAny)
@@ -815,6 +787,229 @@ void plTerrainEditContext::EndStroke(bool bCancel)
 
   UpdateInfoText();
   Broadcast();
+}
+
+bool plTerrainEditContext::CommitTarget(Target& ref_target, plObjectAccessorBase* pAccessor, plPartitionEditing* pPartition)
+{
+  plTerrainTileStore::Tile& tile = *ref_target.m_pTile;
+
+  // a tile that reads other files moves to its own ones, in this undo step
+  if (const plDocumentObject* pComponent = (pPartition != nullptr ? pPartition->FindObject(ref_target.m_Component) : m_pDocument->GetObjectManager()->GetObject(ref_target.m_Component)))
+  {
+    const plStatus adopted = plTerrainTileStore::GetSingleton()->Adopt(tile, pAccessor, pComponent);
+    if (adopted.Failed())
+      plLog::Error("Terrain tile '{}' keeps its files: {}", ref_target.m_sName, adopted.m_sMessage);
+  }
+
+  plTerrainTileEditCommand cmd;
+  cmd.m_Component = ref_target.m_Component;
+  {
+    plTerrainTileRegion before;
+    before.Capture(ref_target.m_Before, ref_target.m_StrokeRect, tile.m_uiBaseLayer);
+    plMemoryStreamContainerWrapperStorage<plDataBuffer> storage(&cmd.m_Before);
+    plMemoryStreamWriter writer(&storage);
+    before.Write(writer);
+  }
+  {
+    plTerrainTileRegion after;
+    after.Capture(tile.m_Data, ref_target.m_StrokeRect, tile.m_uiBaseLayer);
+    plMemoryStreamContainerWrapperStorage<plDataBuffer> storage(&cmd.m_After);
+    plMemoryStreamWriter writer(&storage);
+    after.Write(writer);
+  }
+  ref_target.m_Before = plTerrainTileData();
+
+  // in a partitioned scene each tile's part goes to its cell's history; the parts are one linked undo step
+  const plStatus added = (pPartition != nullptr && ref_target.m_Cell.IsValid()) ? pPartition->AddCommandToCell(ref_target.m_Cell, cmd) : m_pDocument->GetCommandHistory()->AddCommand(cmd);
+  if (added.Failed())
+  {
+    plLog::Error("Terrain edit of '{}' could not be stored: {}", ref_target.m_sName, added.m_sMessage);
+    return false;
+  }
+
+  return true;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// tiles and material
+
+const plTerrainEditContext::Target* plTerrainEditContext::GetReferenceTarget() const
+{
+  for (const Target& target : m_Targets)
+  {
+    if (target.m_sProblem.IsEmpty() && target.m_uiSetIndex != plInvalidIndex)
+      return &target;
+  }
+  return nullptr;
+}
+
+bool plTerrainEditContext::IsSlotFree(plInt32 iX, plInt32 iY) const
+{
+  const Target* pReference = GetReferenceTarget();
+  if (pReference == nullptr)
+    return false;
+
+  const float fSize = m_TileSet.GetTileArea(pReference->m_uiSetIndex).width;
+  const plVec2 vCenter((iX + 0.5f) * fSize, (iY + 0.5f) * fSize);
+
+  // free: no tile covers its centre; beside the terrain: a tile covers the centre of a neighbouring slot
+  bool bBeside = false;
+  for (plUInt32 i = 0; i < m_TileSet.GetCount(); ++i)
+  {
+    const plRectFloat area = m_TileSet.GetTileArea(i);
+    if (area.Contains(vCenter))
+      return false;
+
+    for (plInt32 dy = -1; dy <= 1; ++dy)
+      for (plInt32 dx = -1; dx <= 1; ++dx)
+        bBeside |= (dx != 0 || dy != 0) && area.Contains(vCenter + plVec2(static_cast<float>(dx), static_cast<float>(dy)) * fSize);
+  }
+
+  return bBeside;
+}
+
+bool plTerrainEditContext::FindTileSlot(const plVec2& vView, plInt32& out_iX, plInt32& out_iY) const
+{
+  const Target* pReference = GetReferenceTarget();
+  plEngineViewWidget* pView = GetOwnerView();
+  if (pReference == nullptr || pView == nullptr)
+    return false;
+
+  plVec3 vStart, vDir;
+  if (pView->GetPickingRay(static_cast<plUInt16>(plMath::Max(vView.x, 0.0f)), static_cast<plUInt16>(plMath::Max(vView.y, 0.0f)), vStart, vDir).Failed())
+    return false;
+
+  // the slots lie on the plane of the reference tile
+  const float fPlane = m_TileSet.GetTile(pReference->m_uiSetIndex).m_vOrigin.z;
+  if (plMath::Abs(vDir.z) < 1e-5f)
+    return false;
+  const float t = (fPlane - vStart.z) / vDir.z;
+  if (t <= 0.0f)
+    return false;
+
+  const plVec3 vPoint = vStart + vDir * t;
+  const float fSize = m_TileSet.GetTileArea(pReference->m_uiSetIndex).width;
+  out_iX = static_cast<plInt32>(plMath::Floor(vPoint.x / fSize));
+  out_iY = static_cast<plInt32>(plMath::Floor(vPoint.y / fSize));
+  return IsSlotFree(out_iX, out_iY);
+}
+
+plStatus plTerrainEditContext::AddTile(plInt32 iX, plInt32 iY)
+{
+  if (!IsEditing() || m_bStroke)
+    return plStatus("The Terrain mode is not active, or a stroke is running.");
+
+  if (m_bDirty)
+    Refresh();
+
+  const Target* pReference = GetReferenceTarget();
+  if (pReference == nullptr)
+    return plStatus("There is no editable tile to make the new one like.");
+  if (!IsSlotFree(iX, iY))
+    return plStatus(plFmt("The slot {}, {} is taken or not beside the terrain.", iX, iY));
+
+  plScene2Document* pScene2 = GetScene2(m_pDocument);
+  plPartitionEditing* pPartition = (pScene2 != nullptr && pScene2->IsPartitionMode()) ? pScene2->GetPartitionEditing() : nullptr;
+  const plDocumentObject* pRefComponent = pPartition != nullptr ? pPartition->FindObject(pReference->m_Component) : m_pDocument->GetObjectManager()->GetObject(pReference->m_Component);
+  if (pRefComponent == nullptr)
+    return plStatus("The neighbouring tile is not loaded.");
+
+  const plIReflectedTypeAccessor& acc = pRefComponent->GetTypeAccessor();
+  const plTerrainTileSet::Tile& refTile = m_TileSet.GetTile(pReference->m_uiSetIndex);
+  const float fSize = m_TileSet.GetTileArea(pReference->m_uiSetIndex).width;
+
+  plTerrainDialogs::TileDesc desc;
+  desc.m_iX = iX;
+  desc.m_iY = iY;
+  desc.m_vPosition = plVec3(iX * fSize, iY * fSize, refTile.m_vOrigin.z);
+  desc.m_uiCells = acc.GetValue("Resolution").ConvertTo<plUInt32>();
+  desc.m_fSize = acc.GetValue("Size").ConvertTo<float>();
+  desc.m_fHeightScale = plMath::Max(acc.GetValue("HeightScale").ConvertTo<float>(), 1.0f);
+  desc.m_sMaterial = acc.GetValue("Material").ConvertTo<plString>();
+  desc.m_uiBaseLayer = acc.GetValue("BaseMaterialIndex").ConvertTo<plUInt8>();
+  desc.m_bEnableCollider = acc.GetValue("EnableCollider").ConvertTo<bool>();
+
+  // the heights continue the terrain: each vertex takes the height of the nearest point on the tiles there
+  plTerrainTileData heights;
+  heights.Reset(desc.m_uiCells);
+  const float fSpacing = fSize / static_cast<float>(desc.m_uiCells);
+  for (plUInt32 y = 0; y <= desc.m_uiCells; ++y)
+  {
+    for (plUInt32 x = 0; x <= desc.m_uiCells; ++x)
+    {
+      const plVec2 v(desc.m_vPosition.x + x * fSpacing, desc.m_vPosition.y + y * fSpacing);
+      float fBest = plMath::MaxValue<float>();
+      float fHeight = desc.m_vPosition.z;
+      for (plUInt32 i = 0; i < m_TileSet.GetCount(); ++i)
+      {
+        const plRectFloat area = m_TileSet.GetTileArea(i);
+        const plVec2 vOn(plMath::Clamp(v.x, area.x, area.Right()), plMath::Clamp(v.y, area.y, area.Bottom()));
+        const float fDistance = (vOn - v).GetLengthSquared();
+        float fSampled = 0.0f;
+        if (fDistance < fBest && m_TileSet.SampleHeight(vOn, fSampled))
+        {
+          fBest = fDistance;
+          fHeight = fSampled;
+        }
+      }
+      heights.SetHeight(x, y, fHeight - desc.m_vPosition.z);
+    }
+  }
+
+  plObjectAccessorBase* pAccessor = m_pDocument->GetObjectAccessor();
+  m_bOwnEdit = true;
+  pAccessor->StartTransaction("Add Terrain Tile");
+
+  const plStatus created = plTerrainDialogs::CreateTiles(m_pDocument, plArrayPtr<const plTerrainDialogs::TileDesc>(&desc, 1));
+  if (created.Failed())
+  {
+    pAccessor->CancelTransaction();
+    m_bOwnEdit = false;
+    return created;
+  }
+
+  // the new tile joins the targets (whatever is selected), then takes the heights as an edit in the same undo step
+  m_bTargetAll = true;
+  Refresh();
+  m_bTargetAll = false;
+  m_bDirty = true; // the next update goes back to the selection
+
+  Target* pNew = nullptr;
+  for (Target& target : m_Targets)
+  {
+    if (target.m_pTile != nullptr && target.m_sProblem.IsEmpty() && target.m_pTile->m_Data.GetCellsPerSide() == desc.m_uiCells)
+    {
+      const plVec3 vOrigin = m_TileSet.GetTile(target.m_uiSetIndex).m_vOrigin;
+      if (plMath::IsEqual(vOrigin.x, desc.m_vPosition.x, 0.01f) && plMath::IsEqual(vOrigin.y, desc.m_vPosition.y, 0.01f))
+        pNew = &target;
+    }
+  }
+
+  if (pNew != nullptr)
+  {
+    pNew->m_Before = pNew->m_pTile->m_Data;
+    for (plUInt32 y = 0; y <= desc.m_uiCells; ++y)
+      for (plUInt32 x = 0; x <= desc.m_uiCells; ++x)
+        pNew->m_pTile->m_Data.SetHeight(x, y, heights.GetHeight(x, y));
+
+    pNew->m_StrokeRect = plTerrainDirtyRect();
+    pNew->m_StrokeRect.Add(0, 0);
+    pNew->m_StrokeRect.Add(desc.m_uiCells, desc.m_uiCells);
+    pNew->m_pTile->m_bDirty = true;
+    pNew->m_pTile->m_bPreviewed = false;
+    CommitTarget(*pNew, pAccessor, pPartition);
+    pNew->m_StrokeRect = plTerrainDirtyRect();
+  }
+
+  pAccessor->FinishTransaction();
+  m_bOwnEdit = false;
+
+  if (pNew != nullptr)
+    plTerrainTileStore::GetSingleton()->SendPreview(*pNew->m_pTile, plTerrainDirtyRect());
+
+  UpdateInfoText();
+  Broadcast();
+  return plStatus(PL_SUCCESS);
 }
 
 plStatus plTerrainEditContext::PaintStroke(plArrayPtr<const plVec2> points)
@@ -858,6 +1053,23 @@ plEditorInput plTerrainEditContext::DoMousePressEvent(const plEditorInputEvent& 
 
   m_vMouse = e.m_vPosition;
   m_uiModifiers = e.m_uiModifiers;
+
+  // the Tiles tab adds a tile in the free slot under the cursor
+  if (m_Settings.m_Tab == plTerrainEditTab::Tiles)
+  {
+    plInt32 iX = 0, iY = 0;
+    if (!FindTileSlot(m_vMouse, iX, iY))
+      return plEditorInput::MayBeHandledByOthers;
+
+    const plStatus added = AddTile(iX, iY);
+    if (added.Failed())
+      plLog::Warning("Terrain: no tile added at {}, {}: {}", iX, iY, added.m_sMessage);
+
+    m_bSlotValid = FindTileSlot(m_vMouse, m_iSlotX, m_iSlotY);
+    UpdateBrushVisuals();
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
   const Hit hit = Raycast(m_vMouse);
 
   // a click beside the terrain selects as usual
@@ -899,6 +1111,16 @@ plEditorInput plTerrainEditContext::DoMouseMoveEvent(const plEditorInputEvent& e
 
   m_vMouse = e.m_vPosition;
   m_uiModifiers = e.m_uiModifiers;
+
+  if (m_Settings.m_Tab == plTerrainEditTab::Tiles && !m_bStroke)
+  {
+    m_Hover = Hit();
+    m_bSlotValid = FindTileSlot(m_vMouse, m_iSlotX, m_iSlotY);
+    UpdateBrushVisuals();
+    return plEditorInput::MayBeHandledByOthers;
+  }
+
+  m_bSlotValid = false;
   m_Hover = Raycast(m_vMouse);
 
   if (m_bStroke)
@@ -994,6 +1216,10 @@ plEditorInput plTerrainEditContext::DoKeyPressEvent(const plEditorInputEvent& e)
       SetTab(plTerrainEditTab::Holes);
       return plEditorInput::WasExclusivelyHandled;
 
+    case 'R':
+      SetTab(plTerrainEditTab::Tiles);
+      return plEditorInput::WasExclusivelyHandled;
+
     default:
       break;
   }
@@ -1038,6 +1264,7 @@ void plTerrainEditContext::OnSetOwner(plEngineDocumentWindow* pOwnerWindow, plEn
   pDocument->AddSyncObject(&m_hBrush);
   pDocument->AddSyncObject(&m_hBrushInner);
   pDocument->AddSyncObject(&m_hBrushOff);
+  pDocument->AddSyncObject(&m_hSlot);
 }
 
 void plTerrainEditContext::OnVisibleChanged(bool bVisible)
@@ -1145,6 +1372,37 @@ void plTerrainEditContext::UpdateBrushVisuals()
   m_hBrushOff.SetTransformation(plTransform::MakeIdentity());
   m_hBrushOff.SetVisible(!off.IsEmpty());
 
+  // the Tiles tab: the outline of the tile a click adds, with a plus in its middle
+  plHybridArray<plVec3, 16> slot;
+  const Target* pReference = GetReferenceTarget();
+  if (IsVisible() && IsEditing() && m_Settings.m_Tab == plTerrainEditTab::Tiles && m_bSlotValid && pReference != nullptr)
+  {
+    const float fSize = m_TileSet.GetTileArea(pReference->m_uiSetIndex).width;
+    const float z = m_TileSet.GetTile(pReference->m_uiSetIndex).m_vOrigin.z + 0.1f;
+    const plVec3 c[4] = {
+      plVec3(m_iSlotX * fSize, m_iSlotY * fSize, z),
+      plVec3((m_iSlotX + 1) * fSize, m_iSlotY * fSize, z),
+      plVec3((m_iSlotX + 1) * fSize, (m_iSlotY + 1) * fSize, z),
+      plVec3(m_iSlotX * fSize, (m_iSlotY + 1) * fSize, z),
+    };
+    for (plUInt32 i = 0; i < 4; ++i)
+    {
+      slot.PushBack(c[i]);
+      slot.PushBack(c[(i + 1) % 4]);
+    }
+
+    const plVec3 vMid = (c[0] + c[2]) * 0.5f;
+    const float fArm = fSize * 0.1f;
+    slot.PushBack(vMid - plVec3(fArm, 0, 0));
+    slot.PushBack(vMid + plVec3(fArm, 0, 0));
+    slot.PushBack(vMid - plVec3(0, fArm, 0));
+    slot.PushBack(vMid + plVec3(0, fArm, 0));
+  }
+
+  m_hSlot.SetLines(slot);
+  m_hSlot.SetTransformation(plTransform::MakeIdentity());
+  m_hSlot.SetVisible(!slot.IsEmpty());
+
   if (bWasOff != m_bBrushOffTerrain)
   {
     UpdateInfoText();
@@ -1186,10 +1444,14 @@ void plTerrainEditContext::UpdateInfoText()
       sInfo.AppendFormat(" ({} unsaved)", uiUnsaved);
 
     const plTerrainBrushOp::Enum op = m_Settings.GetOp();
-    sInfo.AppendFormat(" \xC2\xB7 drag to {}", GetOpVerb(op));
-
-    if (m_Settings.m_Tab == plTerrainEditTab::Sculpt)
+    if (m_Settings.m_Tab == plTerrainEditTab::Tiles)
     {
+      sInfo.Append(" \xC2\xB7 click a free square beside the terrain to add a tile like its neighbour");
+    }
+    else if (m_Settings.m_Tab == plTerrainEditTab::Sculpt)
+    {
+      sInfo.AppendFormat(" \xC2\xB7 drag to {}", GetOpVerb(op));
+
       if (op == plTerrainBrushOp::Flatten)
       {
         if (m_bHasFlattenTarget)
@@ -1202,7 +1464,7 @@ void plTerrainEditContext::UpdateInfoText()
     }
     else if (m_Settings.m_Tab == plTerrainEditTab::Paint)
     {
-      sInfo.AppendFormat(" layer {} \xC2\xB7 Ctrl erases", m_Settings.m_uiLayer);
+      sInfo.AppendFormat(" \xC2\xB7 drag to {} layer {} \xC2\xB7 Ctrl erases", GetOpVerb(op), m_Settings.m_uiLayer);
       for (plUInt32 i = 0; i < m_CoverageLayers.GetCount(); ++i)
       {
         if (m_CoverageLayers[i] == m_Settings.m_uiLayer)
@@ -1211,7 +1473,7 @@ void plTerrainEditContext::UpdateInfoText()
     }
     else
     {
-      sInfo.Append(" \xC2\xB7 Ctrl fills");
+      sInfo.AppendFormat(" \xC2\xB7 drag to {} \xC2\xB7 Ctrl fills", GetOpVerb(op));
     }
 
     if (m_bBrushOffTerrain)
