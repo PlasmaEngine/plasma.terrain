@@ -102,7 +102,7 @@ namespace
 
   /// The object's global transform from its and its parents' local transform properties, so objects of any layer of
   /// the scene can be placed, whichever layer is active.
-  plTransform ComputeGlobalTransform(const plDocumentObject* pObject)
+  plTransform ComputeTargetTransform(const plDocumentObject* pObject)
   {
     plTransform t = plGameObjectDocument::QueryLocalTransform(pObject);
     for (const plDocumentObject* pParent = pObject->GetParent(); pParent != nullptr && pParent->GetType() == plGetStaticRTTI<plGameObject>(); pParent = pParent->GetParent())
@@ -442,7 +442,7 @@ void plTerrainEditContext::Refresh()
     if (!bActive && !target.m_Cell.IsValid())
       target.m_sProblem = "it is in another layer; make that layer active to edit it";
 
-    const plTransform transform = ComputeGlobalTransform(pObject);
+    const plTransform transform = ComputeTargetTransform(pObject);
     const plVec3 vScale = transform.m_vScale;
     const bool bUpright = transform.m_qRotation.IsEqualRotation(plQuat::MakeIdentity(), 0.001f);
     const bool bUniform = plMath::IsEqual(vScale.x, vScale.y, 0.001f) && vScale.x > 0.0f;
