@@ -1,5 +1,6 @@
 #include <EditorPluginTerrain/EditorPluginTerrainPCH.h>
 
+#include <EditorFramework/Assets/AssetCurator.h>
 #include <EditorFramework/Document/GameObjectDocument.h>
 #include <EditorPluginScene/Scene/Scene2Document.h>
 #include <EditorPluginScene/WorldStreaming/PartitionEditing.h>
@@ -155,11 +156,28 @@ namespace
     return s;
   }
 
+  /// The material new tiles get, as a property value: the package's HeightfieldTerrain material.
+  plString GetDefaultMaterial()
+  {
+    // found by path where the package is mounted; the GUID it ships with otherwise
+    plUuid guid(16926755640102286251ull, 5567642352271245084ull);
+    if (plAssetCurator* pCurator = plAssetCurator::GetSingleton())
+    {
+      if (auto pAsset = pCurator->FindSubAsset("Terrain/Materials/HeightfieldTerrain.plMaterialAsset", true))
+        guid = pAsset->m_Data.m_Guid;
+    }
+
+    plStringBuilder sGuid;
+    plConversionUtils::ToString(guid, sGuid);
+    return sGuid;
+  }
+
   /// Adds the tile objects inside the open transaction. In partition mode each goes to its grid cell, created if needed.
   plStatus CreateTileObjects(plGameObjectDocument* pDocument, plArrayPtr<const NewTile> tiles)
   {
     plScene2Document* pScene2 = plDynamicCast<plScene2Document*>(pDocument);
     plPartitionEditing* pPartition = GetPartition(pDocument);
+    const plString sMaterial = GetDefaultMaterial();
 
     for (const NewTile& tile : tiles)
     {
@@ -195,6 +213,7 @@ namespace
       PL_SUCCEED_OR_RETURN(SetProperty(pDocument, pPartition, cell, component, "Resolution", static_cast<plInt64>(tile.m_uiCells)));
       PL_SUCCEED_OR_RETURN(SetProperty(pDocument, pPartition, cell, component, "Size", tile.m_fSize));
       PL_SUCCEED_OR_RETURN(SetProperty(pDocument, pPartition, cell, component, "HeightScale", tile.m_fHeightScale));
+      PL_SUCCEED_OR_RETURN(SetProperty(pDocument, pPartition, cell, component, "Material", sMaterial));
 
       if (!tile.m_sHeightImage.IsEmpty())
       {
