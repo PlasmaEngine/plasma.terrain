@@ -21,6 +21,10 @@ public class TerrainTestModule : ModuleRules
             PublicIncludePaths.Add(Path.Combine(unitTestsRoot, "TestFramework", "Platform", "Win"));
         }
 
+        // TerrainSystem.h includes the shared shader headers
+        PrivateIncludePaths.Add(Path.Combine(PlasmaPackageSdk.Root, "Data", "Base"));
+        PrivateIncludePaths.Add(Path.Combine(PlasmaPackageSdk.Root, "Data", "Plugins"));
+
         PlasmaPackageSdk.AddImportLibrary(this, context, "plTestFramework");
         PlasmaPackageSdk.AddPackagePluginImport(this, context, "Source/TerrainPlugin", "plTerrainPlugin");
     }
