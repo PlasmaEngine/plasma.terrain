@@ -12,7 +12,7 @@ PluginInfo
 	string %MaxEngineVersion{"0.12.2"}
 	string %Description{"Adds support for terrain."}
 	string %EditorPlugins{"plEditorPluginTerrain"}
-	string %EditorEnginePlugins{}
+	string %EditorEnginePlugins{"plEnginePluginTerrain"}
 	string %RuntimePlugins{"plTerrainPlugin"}
 	string %PackageDependencies{}
 	string %RequiredPlugins{}
