@@ -3,6 +3,7 @@
 #include <EditorFramework/DocumentWindow/GameObjectDocumentWindow.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditStrip.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditTool.h>
+#include <EditorPluginTerrain/EditTools/TerrainLayerPanel.h>
 #include <EditorUi/Runtime.h>
 #include <GuiFoundation/PropertyGrid/ManipulatorManager.h>
 
@@ -80,11 +81,15 @@ void plTerrainEditTool::CreateStrips()
   DestroyStrips();
 
   for (plEngineViewWidget* pView : GetWindow()->GetViewWidgets())
+  {
     m_Strips.PushBack(PL_DEFAULT_NEW(plTerrainEditStrip, pView, &m_Context));
+    m_Panels.PushBack(PL_DEFAULT_NEW(plTerrainLayerPanel, pView, &m_Context));
+  }
 }
 
 void plTerrainEditTool::DestroyStrips()
 {
+  m_Panels.Clear();
   m_Strips.Clear();
 }
 

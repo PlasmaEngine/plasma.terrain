@@ -35,6 +35,7 @@ private:
 
   bool FollowPanel();
   void Detach();
+  float GetAvailableWidth() const;
   void Rebuild();
 
   plEngineViewWidget* m_pView = nullptr;

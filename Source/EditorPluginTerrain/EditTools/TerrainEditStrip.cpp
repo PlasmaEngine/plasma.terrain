@@ -5,6 +5,7 @@
 #include <EditorPluginTerrain/Dialogs/TerrainDialogs.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditContext.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditStrip.h>
+#include <EditorPluginTerrain/EditTools/TerrainLayerPanel.h>
 #include <EditorUi/Content.h>
 #include <EditorUi/Surface.h>
 #include <EditorUi/Widgets.h>
@@ -332,7 +333,7 @@ void plTerrainEditStrip::ActivateChip(plStringView sChip)
 
 void plTerrainEditStrip::TerrainEditEventHandler(const plTerrainEditEvent& e)
 {
-  if (e.m_pContext != m_pContext)
+  if (e.m_pContext != m_pContext || e.m_bHoverOnly)
     return;
 
   // a slider drag only changes numbers: rebuilding would take the slider away from under the mouse
@@ -362,8 +363,17 @@ void plTerrainEditStrip::Poll()
     return;
   }
 
-  if (m_pView != nullptr && m_pContent != nullptr && plMath::Abs(plMath::Max(m_pView->GetViewportSize().x - 2.0f * s_fStripMargin, 240.0f) - m_fBuiltWidth) > 0.5f)
+  if (m_pView != nullptr && m_pContent != nullptr && plMath::Abs(GetAvailableWidth() - m_fBuiltWidth) > 0.5f)
     Rebuild();
+}
+
+float plTerrainEditStrip::GetAvailableWidth() const
+{
+  if (m_pView == nullptr)
+    return 4096.0f;
+
+  // left of the layer panel
+  return plMath::Max(m_pView->GetViewportSize().x - 2.0f * s_fStripMargin - plTerrainLayerPanel::GetWidth(*m_pContext), 240.0f);
 }
 
 void plTerrainEditStrip::ReadSliders()
@@ -496,7 +506,7 @@ void plTerrainEditStrip::Rebuild()
   AddChip(chips, "Export", "Export", {}, "Write the tiles in view to one heightmap (RAW r16 or DDS)", false);
   AddChip(chips, "Done", "Done", "Esc", "Leave the Terrain mode (Esc)", false, true);
 
-  const float fAvailable = m_pView != nullptr ? plMath::Max(m_pView->GetViewportSize().x - 2.0f * s_fStripMargin, 240.0f) : 4096.0f;
+  const float fAvailable = GetAvailableWidth();
   m_fBuiltWidth = fAvailable;
 
   struct Row
@@ -546,9 +556,11 @@ void plTerrainEditStrip::Rebuild()
   constexpr float fValueWidth = 52.0f;
   constexpr float fSliderBlock = fLabelWidth + s_fSliderWidth + 6.0f + fValueWidth;
   constexpr float fSliderGap = 12.0f;
+  // the Paint tab's layer panel has the brush sliders
+  const bool bSliders = plTerrainLayerPanel::GetWidth(*m_pContext) <= 0.0f;
   const plUInt32 uiSlidersPerRow = plMath::Clamp(static_cast<plUInt32>((fAvailable - 16.0f + fSliderGap) / (fSliderBlock + fSliderGap)), 1u, 3u);
-  const plUInt32 uiSliderRows = (3 + uiSlidersPerRow - 1) / uiSlidersPerRow;
-  const float fSlidersWidth = uiSlidersPerRow * fSliderBlock + (uiSlidersPerRow - 1) * fSliderGap + 16.0f;
+  const plUInt32 uiSliderRows = bSliders ? (3 + uiSlidersPerRow - 1) / uiSlidersPerRow : 0;
+  const float fSlidersWidth = bSliders ? uiSlidersPerRow * fSliderBlock + (uiSlidersPerRow - 1) * fSliderGap + 16.0f : 0.0f;
 
   const plString& sInfo = m_pContext->GetInfoText();
   const float fInfoWidth = sInfo.IsEmpty() ? 0.0f : plMath::Min(plMath::Ceil(MeasureCodeText(sInfo, s_uiInfoFontSize)) + 16.0f, fAvailable);
@@ -556,7 +568,7 @@ void plTerrainEditStrip::Rebuild()
   const float fChipsHeight = rows.GetCount() * s_fPillHeight + (rows.GetCount() - 1) * s_fRowGap;
   const float fSlidersY = fChipsHeight + s_fRowGap;
   const float fSlidersHeight = uiSliderRows * s_fSliderRowHeight;
-  const float fInfoY = fSlidersY + fSlidersHeight + s_fRowGap;
+  const float fInfoY = bSliders ? fSlidersY + fSlidersHeight + s_fRowGap : fSlidersY;
 
   float fWidth = plMath::Max(fSlidersWidth, fInfoWidth);
   for (const Row& row : rows)
@@ -602,14 +614,6 @@ void plTerrainEditStrip::Rebuild()
     }
   }
 
-  plUiPanel* pSliders = Panel(pRoot);
-  Place(pSliders, 0.0f, fSlidersY, fSlidersWidth, fSlidersHeight);
-  pSliders->m_Color = Background();
-  pSliders->m_fBorderWidth = 1.0f;
-  pSliders->m_BorderColor = Line();
-  pSliders->m_vCornerRadius = plVec4(6);
-  cover.PushBack(plRectFloat(0.0f, fSlidersY, fSlidersWidth, fSlidersHeight));
-
   struct SliderDesc
   {
     const char* m_szLabel;
@@ -624,7 +628,19 @@ void plTerrainEditStrip::Rebuild()
     {"Falloff", "Terrain.FalloffSlider", "Terrain.FalloffText", "0 % changes the whole circle fully; 100 % fades from the centre to the edge"},
   };
 
-  for (plUInt32 k = 0; k < PL_ARRAY_SIZE(sliders); ++k)
+  plUiPanel* pSliders = nullptr;
+  if (bSliders)
+  {
+    pSliders = Panel(pRoot);
+    Place(pSliders, 0.0f, fSlidersY, fSlidersWidth, fSlidersHeight);
+    pSliders->m_Color = Background();
+    pSliders->m_fBorderWidth = 1.0f;
+    pSliders->m_BorderColor = Line();
+    pSliders->m_vCornerRadius = plVec4(6);
+    cover.PushBack(plRectFloat(0.0f, fSlidersY, fSlidersWidth, fSlidersHeight));
+  }
+
+  for (plUInt32 k = 0; k < (bSliders ? PL_ARRAY_SIZE(sliders) : 0u); ++k)
   {
     const SliderDesc& desc = sliders[k];
     const float sx = 8.0f + (k % uiSlidersPerRow) * (fSliderBlock + fSliderGap);

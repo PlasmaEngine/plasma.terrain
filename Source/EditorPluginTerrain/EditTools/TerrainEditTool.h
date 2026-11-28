@@ -5,6 +5,7 @@
 #include <ToolsFoundation/Document/DocumentManager.h>
 
 class plTerrainEditStrip;
+class plTerrainLayerPanel;
 
 /// \brief The Terrain mode: sculpts, paints and cuts holes in heightfields in the views, see plTerrainEditContext.
 /// Started from the toolbar or the Terrain.Edit action (Shift+T); Esc leaves it.
@@ -45,4 +46,5 @@ private:
 
   plTerrainEditContext m_Context;
   plHybridArray<plUniquePtr<plTerrainEditStrip>, 4> m_Strips;
+  plHybridArray<plUniquePtr<plTerrainLayerPanel>, 4> m_Panels;
 };

@@ -39,6 +39,7 @@ struct PL_TERRAINPLUGIN_DLL plTerrainBrushStamp
   float m_fNoiseScale = 8.0f;            ///< Noise feature size in metres.
   plUInt8 m_uiLayer = 0;                 ///< Paint.
   plUInt8 m_uiBaseLayer = 0;             ///< Erase, FillHole.
+  plUInt32 m_uiLockedLayers = 0;         ///< Paint and Erase: bit N set keeps the weight of layer N (0 to 31) as it is.
 };
 
 /// \brief The weight of a dab at a distance from its centre: 1 inside the hard core, 0 at the radius, smoothstep between.
@@ -76,7 +77,10 @@ PL_TERRAINPLUGIN_DLL plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& r
 
 /// \brief Adds \a fAmount (0 to 1) of \a uiLayer to packed layers, keeping the three strongest and the total at full
 /// weight. Holes are left alone.
-PL_TERRAINPLUGIN_DLL plUInt64 plTerrainAddLayer(plUInt64 uiPacked, plUInt8 uiLayer, float fAmount);
+///
+/// Locked layers (bit N of \a uiLockedLayers for layer N, 0 to 31) keep their weight and their slot: the layer gains
+/// only from the unlocked ones, and a vertex whose slots all hold locked layers is left as it is.
+PL_TERRAINPLUGIN_DLL plUInt64 plTerrainAddLayer(plUInt64 uiPacked, plUInt8 uiLayer, float fAmount, plUInt32 uiLockedLayers = 0);
 
 /// \brief Makes packed layers a hole: index 255 in slot 0 and the two strongest layers moved behind it, so FillHole can
 /// bring them back.

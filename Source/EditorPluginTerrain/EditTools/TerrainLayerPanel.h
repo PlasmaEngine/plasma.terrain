@@ -1,0 +1,65 @@
+#pragma once
+
+#include <EditorPluginTerrain/EditorPluginTerrainDLL.h>
+#include <EditorUi/Runtime.h>
+
+class plEditorUiContent;
+class plEditorUiEngineViewPanel;
+class plEngineViewWidget;
+class plTerrainEditContext;
+struct plTerrainEditEvent;
+
+/// \brief The Paint tab's layer panel, docked along a viewport's right edge and drawn by the engine UI over the view.
+///
+/// One row per paint layer (plTerrainEditContext::GetPanelLayers()), in slot order: its key (1 to 8), the layer's
+/// texture as a thumbnail (its colour when the material names no image), its name, slot and coverage, and a lock that
+/// keeps its weight while other layers are painted. The base layer is the last row: what unpainted ground shows, never
+/// locked. A click on a row paints with that layer. Under the rows, the brush's Radius, Strength and Softness.
+///
+/// A card follows the cursor over the terrain with the layers under the brush, strongest first.
+///
+/// One panel follows each view of the window while the mode is active; it shows in the Paint tab only.
+class plTerrainLayerPanel
+{
+  PL_DISALLOW_COPY_AND_ASSIGN(plTerrainLayerPanel);
+
+public:
+  plTerrainLayerPanel(plEngineViewWidget* pView, plTerrainEditContext* pContext);
+  ~plTerrainLayerPanel();
+
+  /// How much of a view's right edge the panel takes in the context's state, in logical units (0 outside the Paint tab).
+  static float GetWidth(const plTerrainEditContext& context);
+
+  /// Does what clicking the element does ("Layers.<name>").
+  void Activate(plStringView sElement);
+
+private:
+  void TerrainEditEventHandler(const plTerrainEditEvent& e);
+  void ViewDestroyingHandler(plEngineViewWidget& ref_view);
+  void Poll();
+  void ReadSliders();
+  void WriteSliders();
+
+  bool FollowPanel();
+  void Detach();
+  plString ComputeLayout() const;
+  void Rebuild();
+  void RebuildCard();
+  void PlaceCard();
+
+  plEngineViewWidget* m_pView = nullptr;
+  plTerrainEditContext* m_pContext = nullptr;
+  plEditorUiEngineViewPanel* m_pPanel = nullptr;
+  plEditorUiContent* m_pContent = nullptr;
+  plEditorUiContent* m_pCard = nullptr;
+  plEventSubscriptionID m_ViewSubscription = 0;
+  plEditorUiTimerGroup m_Timers;
+
+  float m_fShownRadius = -1.0f;
+  float m_fShownStrength = -1.0f;
+  float m_fShownFalloff = -1.0f;
+
+  plString m_sLayout;
+  plString m_sCardLayout;
+  plVec2 m_vCardSize = plVec2::MakeZero();
+};

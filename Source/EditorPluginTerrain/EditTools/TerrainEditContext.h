@@ -8,6 +8,7 @@
 #include <TerrainPlugin/Editing/TerrainTileSet.h>
 
 class plGameObjectDocument;
+class plEngineViewWidget;
 class plDocumentObjectManager;
 class plSelectionManager;
 class plTerrainEditContext;
@@ -22,6 +23,7 @@ struct plCommandHistoryEvent;
 struct plTerrainEditEvent
 {
   const plTerrainEditContext* m_pContext = nullptr;
+  bool m_bHoverOnly = false; ///< only the cursor moved (the readout card follows it); nothing else changed
 };
 
 /// \brief The tab of the Terrain mode.
@@ -48,6 +50,7 @@ struct PL_EDITORPLUGINTERRAIN_DLL plTerrainEditSettings
   float m_fFalloff = 0.5f;    ///< 0 hard to 1 soft
   float m_fNoiseScale = 16.0f; ///< metres
   plUInt8 m_uiLayer = 1;      ///< the layer Paint adds
+  plUInt32 m_uiLockedLayers = 0; ///< bit N: Paint and Erase keep layer N's weight (layers 0 to 31)
   bool m_bShowLayer = false;  ///< the info line lists the picked layer's coverage
 
   static constexpr float s_fMinRadius = 0.5f;
@@ -71,7 +74,9 @@ struct PL_EDITORPLUGINTERRAIN_DLL plTerrainEditSettings
 ///   Shift smooths while held. Ctrl+click with Flatten takes the height under the cursor as the target; otherwise the
 ///   stroke flattens to the height where it started. Alt and the other buttons stay with the camera.
 /// - [ and ] change the radius, Shift+[ and Shift+] the strength; Ctrl+wheel the radius, Shift+wheel the strength.
-/// - 1 to 5 pick the brush of the tab, Q, W, E and R the tabs, Esc leaves.
+/// - 1 to 5 pick the brush of the Sculpt and Holes tabs; in the Paint tab 1 to 8 pick the layer panel's rows
+///   (plTerrainLayerPanel). Q, W, E and R pick the tabs, Esc leaves.
+/// - Paint and Erase keep the weight of locked layers (SetLayerLocked()).
 /// - The Tiles tab (R) outlines the free grid slot under the cursor beside the tiles; a click adds a tile there (AddTile()).
 ///
 /// While a stroke runs, each tile it touches is previewed in the engine process (plTerrainTilePreviewMsg) at most every
@@ -122,6 +127,25 @@ public:
 
   /// The layers painted on the targets, strongest first (index, share of the vertices 0 to 1), at most \a uiMax.
   void GetLayerCoverage(plDynamicArray<plUInt8>& out_layers, plDynamicArray<float>& out_shares, plUInt32 uiMax) const;
+
+  /// The share of the targets' vertices a layer covers, 0 to 1.
+  float GetLayerShare(plUInt8 uiLayer) const;
+
+  /// The rows of the layer panel, in slot order, the base layer left out (it is the panel's last row): the layers the
+  /// material names, the ones painted on the targets and the one Paint adds. Keys 1 to 8 pick the first eight.
+  void GetPanelLayers(plDynamicArray<plUInt8>& out_layers) const;
+
+  /// Locked layers keep their weight while Paint and Erase add others (layers 0 to 31; the base layer cannot be locked).
+  bool IsLayerLocked(plUInt8 uiLayer) const;
+  void SetLayerLocked(plUInt8 uiLayer, bool bLocked);
+
+  /// The layers at the vertex under the brush, strongest first, with their share 0 to 1. Empty off the terrain and in
+  /// a hole (out_bHole).
+  void GetUnderBrush(plDynamicArray<plUInt8>& out_layers, plDynamicArray<float>& out_shares, bool& out_bHole) const;
+
+  /// The view the cursor was last over, and where in it (logical units); null when it is not over the terrain.
+  plEngineViewWidget* GetHoverView() const { return m_Hover.m_bValid ? m_pHoverView : nullptr; }
+  plVec2 GetMousePosition() const { return m_vMouse; }
 
   /// The info line of the strip: targets, what a click does, problems, the last stroke's cost.
   const plString& GetInfoText() const { return m_sInfo; }
@@ -214,7 +238,7 @@ private:
   // visuals
   void UpdateBrushVisuals();
   void UpdateInfoText();
-  void Broadcast();
+  void Broadcast(bool bHoverOnly = false);
   void Notify();
 
   // document events
@@ -257,6 +281,7 @@ private:
   plDynamicArray<plTerrainDirtyRect> m_DabDirty;
 
   // cursor
+  plEngineViewWidget* m_pHoverView = nullptr;
   plVec2 m_vMouse = plVec2::MakeZero();
   plUInt8 m_uiModifiers = 0;
   Hit m_Hover;

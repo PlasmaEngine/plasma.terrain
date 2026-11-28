@@ -1,0 +1,716 @@
+#include <EditorPluginTerrain/EditorPluginTerrainPCH.h>
+
+#include <EditorFramework/DocumentWindow/EngineViewWidget.h>
+#include <EditorFramework/EngineShell/EngineViewPanel.h>
+#include <EditorPluginTerrain/EditTools/TerrainEditContext.h>
+#include <EditorPluginTerrain/EditTools/TerrainLayerPanel.h>
+#include <EditorUi/Content.h>
+#include <EditorUi/Surface.h>
+#include <EditorUi/Tiles.h>
+#include <EditorUi/Widgets.h>
+#include <GameUiPlugin/Components/UiMessages.h>
+#include <GameUiPlugin/Elements/UiElements.h>
+
+namespace
+{
+  constexpr float s_fPanelWidth = 264.0f;
+  constexpr float s_fHeaderHeight = 30.0f;
+  constexpr float s_fRowsPadding = 6.0f;
+  constexpr float s_fRowHeight = 52.0f;
+  constexpr float s_fRowGap = 2.0f;
+  constexpr float s_fRowPadding = 6.0f;
+  constexpr float s_fKeyColumn = 18.0f;
+  constexpr float s_fThumbSize = 40.0f;
+  constexpr float s_fLockSize = 24.0f;
+  constexpr float s_fColumnGap = 8.0f;
+  constexpr float s_fBaseGap = 4.0f;
+  constexpr float s_fSliderRowHeight = 28.0f;
+  constexpr float s_fNoteHeight = 40.0f;
+  constexpr float s_fKeyHeight = 16.0f;
+  constexpr plUInt32 s_uiKeyRows = 8;
+
+  constexpr float s_fCardWidth = 180.0f;
+  constexpr float s_fCardLineHeight = 18.0f;
+  constexpr float s_fCardOffset = 18.0f;
+
+  void Place(plUiElement* pElement, float x, float y, float fWidth, float fHeight)
+  {
+    pElement->m_vAnchorMin = pElement->m_vAnchorMax = plVec2::MakeZero();
+    pElement->m_vOffsets = plVec4(x, y, fWidth, fHeight);
+  }
+
+  plUiText* Label(plUiElement* pParent, plStringView sText, float x, float y, float fWidth, float fHeight, plColorGammaUB color, plUInt32 uiFontSize)
+  {
+    plUiText* pText = plEditorUi::Text(pParent, sText);
+    Place(pText, x, y, fWidth, fHeight);
+    pText->m_uiFontSize = uiFontSize;
+    pText->m_Color = color;
+    pText->m_Overflow = plUiTextOverflow::Ellipsis;
+    return pText;
+  }
+
+  void BuildKeyCap(plUiElement* pParent, plStringView sKey, float x, float y)
+  {
+    using namespace plEditorUi;
+
+    const float fWidth = plMath::Ceil(MeasureCodeText(sKey, MinFontSize)) + 8.0f;
+
+    plUiPanel* pEdge = Panel(pParent);
+    Place(pEdge, x + (s_fKeyColumn - fWidth) * 0.5f, y, fWidth, s_fKeyHeight);
+    pEdge->m_Color = Border();
+    pEdge->m_vCornerRadius = plVec4(3);
+
+    plUiPanel* pFace = Panel(pEdge);
+    Place(pFace, 1.0f, 1.0f, fWidth - 2.0f, s_fKeyHeight - 3.0f);
+    pFace->m_Color = Surface();
+    pFace->m_vCornerRadius = plVec4(2);
+
+    plUiText* pText = Text(pEdge, sKey);
+    Place(pText, 0.0f, 0.0f, fWidth, s_fKeyHeight - 1.0f);
+    pText->m_hFont = GetCodeFont();
+    pText->m_uiFontSize = MinFontSize;
+    pText->m_Color = Dim();
+    pText->m_HAlign = plUiTextHAlign::Center;
+  }
+
+  /// The layer's texture over its colour: the colour shows while the image loads, and for layers without one.
+  void BuildThumbnail(plUiElement* pParent, const plTerrainLayerInfo& info, float x, float y, float fSize, plBlackboard& ref_board, plStringView sBinding)
+  {
+    using namespace plEditorUi;
+
+    plUiPanel* pSwatch = Panel(pParent);
+    Place(pSwatch, x, y, fSize, fSize);
+    pSwatch->m_Color = info.m_Swatch;
+    pSwatch->m_vCornerRadius = plVec4(4);
+    pSwatch->m_fBorderWidth = 1.0f;
+    pSwatch->m_BorderColor = Line();
+    pSwatch->m_bContentEdge = true;
+
+    const plString sThumbnail = info.m_sTexture.IsEmpty() ? plString() : plEditorUiThumbnailCache::Get(info.m_sTexture);
+    if (sThumbnail.IsEmpty())
+      return;
+
+    ref_board.SetEntryValue(sBinding, sThumbnail);
+
+    plUiBoundImage* pImage = PL_DEFAULT_NEW(plUiBoundImage);
+    pImage->m_BrushMode = plUiBrushMode::Image;
+    pImage->m_sTextureBinding = sBinding;
+    pImage->m_Color = plColorGammaUB(255, 255, 255, 255);
+    pImage->m_vCornerRadius = plVec4(4);
+    pSwatch->m_Children.PushBack(pImage);
+    Place(pImage, 0.0f, 0.0f, fSize, fSize);
+  }
+
+  class plEditorUiTerrainLayerContent : public plEditorUiContent
+  {
+  public:
+    explicit plEditorUiTerrainLayerContent(plStringView sName)
+      : plEditorUiContent(sName)
+    {
+    }
+
+    plDelegate<void(plStringView)> m_OnElement;
+    plDelegate<void()> m_OnUpdate;
+
+  protected:
+    void OnUiEvent(const plMsgUiEvent& event) override
+    {
+      const plStringView sId = event.m_sIdentifier.GetView();
+      if (sId.StartsWith("Layers.") && m_OnElement.IsValid())
+        m_OnElement(sId);
+    }
+
+    void OnUiUpdate() override
+    {
+      if (m_OnUpdate.IsValid())
+        m_OnUpdate();
+    }
+  };
+
+  // the radius slider is logarithmic: fine control for small brushes
+  float RadiusToSlider(float fRadius)
+  {
+    const float fMin = plTerrainEditSettings::s_fMinRadius;
+    const float fMax = plTerrainEditSettings::s_fMaxRadius;
+    return plMath::Clamp(plMath::Ln(fRadius / fMin) / plMath::Ln(fMax / fMin), 0.0f, 1.0f);
+  }
+
+  float SliderToRadius(float fValue)
+  {
+    const float fMin = plTerrainEditSettings::s_fMinRadius;
+    const float fMax = plTerrainEditSettings::s_fMaxRadius;
+    return fMin * plMath::Pow(fMax / fMin, plMath::Clamp(fValue, 0.0f, 1.0f));
+  }
+
+  plString FormatRadius(float fRadius)
+  {
+    plStringBuilder s;
+    s.SetFormat("{} m", plArgF(fRadius, fRadius < 10.0f ? 1 : 0));
+    return s;
+  }
+
+  plString FormatPercent(float fValue)
+  {
+    plStringBuilder s;
+    s.SetFormat("{} %", plMath::RoundToInt(fValue * 100.0f));
+    return s;
+  }
+
+  /// "4 %" for a share, "<1 %" for a trace of a layer, so painted layers never read as 0 %.
+  plString FormatShare(float fShare)
+  {
+    if (fShare > 0.0f && fShare < 0.005f)
+      return "<1 %";
+    return FormatPercent(fShare);
+  }
+
+  bool ParseIndex(plStringView sElement, plStringView sPrefix, plUInt8& out_uiIndex)
+  {
+    if (!sElement.StartsWith(sPrefix))
+      return false;
+
+    plStringView sNumber = sElement;
+    sNumber.Shrink(sPrefix.GetElementCount(), 0);
+    plUInt32 uiIndex = 0;
+    if (plConversionUtils::StringToUInt(sNumber, uiIndex).Failed() || uiIndex > 255)
+      return false;
+
+    out_uiIndex = static_cast<plUInt8>(uiIndex);
+    return true;
+  }
+} // namespace
+
+float plTerrainLayerPanel::GetWidth(const plTerrainEditContext& context)
+{
+  return context.IsEditing() && context.GetSettings().m_Tab == plTerrainEditTab::Paint ? s_fPanelWidth : 0.0f;
+}
+
+plTerrainLayerPanel::plTerrainLayerPanel(plEngineViewWidget* pView, plTerrainEditContext* pContext)
+  : m_pView(pView)
+  , m_pContext(pContext)
+{
+  plTerrainEditContext::s_Events.AddEventHandler(plMakeDelegate(&plTerrainLayerPanel::TerrainEditEventHandler, this));
+  m_ViewSubscription = m_pView->m_Destroying.AddEventHandler(plMakeDelegate(&plTerrainLayerPanel::ViewDestroyingHandler, this));
+
+  m_Timers.Start(plTime::MakeFromMilliseconds(100), [this]()
+    { Poll(); }, true);
+
+  FollowPanel();
+  Rebuild();
+}
+
+plTerrainLayerPanel::~plTerrainLayerPanel()
+{
+  m_Timers.StopAll();
+  Detach();
+
+  if (m_pView != nullptr)
+    m_pView->m_Destroying.RemoveEventHandler(m_ViewSubscription);
+
+  plTerrainEditContext::s_Events.RemoveEventHandler(plMakeDelegate(&plTerrainLayerPanel::TerrainEditEventHandler, this));
+}
+
+void plTerrainLayerPanel::ViewDestroyingHandler(plEngineViewWidget& ref_view)
+{
+  PL_IGNORE_UNUSED(ref_view);
+
+  Detach();
+  m_pView = nullptr;
+  m_ViewSubscription = 0;
+}
+
+bool plTerrainLayerPanel::FollowPanel()
+{
+  plEditorUiEngineViewPanel* pPanel = m_pView != nullptr ? plEditorUiEngineViewPanel::FindForView(m_pView) : nullptr;
+  if (pPanel == m_pPanel)
+    return m_pPanel != nullptr;
+
+  m_pPanel = pPanel;
+  m_pContent = nullptr;
+  m_pCard = nullptr;
+  m_sLayout.Clear();
+  m_sCardLayout.Clear();
+
+  if (m_pPanel == nullptr)
+    return false;
+
+  plEditorUiTerrainLayerContent* pContent = PL_DEFAULT_NEW(plEditorUiTerrainLayerContent, "Terrain.LayerPanel");
+  pContent->m_OnElement = [this](plStringView sElement)
+  {
+    m_Timers.Start(plTime::MakeZero(), [this, sElement = plString(sElement)]()
+      { Activate(sElement); });
+  };
+  pContent->m_OnUpdate = [this]()
+  { ReadSliders(); };
+  m_pContent = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pContent, plFoundation::GetDefaultAllocator()));
+
+  plEditorUiTerrainLayerContent* pCard = PL_DEFAULT_NEW(plEditorUiTerrainLayerContent, "Terrain.UnderBrush");
+  m_pCard = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pCard, plFoundation::GetDefaultAllocator()));
+
+  m_fShownRadius = m_fShownStrength = m_fShownFalloff = -1.0f;
+  return true;
+}
+
+void plTerrainLayerPanel::Detach()
+{
+  if (m_pPanel != nullptr && m_pView != nullptr && plEditorUiEngineViewPanel::FindForView(m_pView) == m_pPanel)
+  {
+    if (m_pContent != nullptr)
+      m_pPanel->RemoveChild(m_pContent);
+    if (m_pCard != nullptr)
+      m_pPanel->RemoveChild(m_pCard);
+  }
+
+  m_pPanel = nullptr;
+  m_pContent = nullptr;
+  m_pCard = nullptr;
+}
+
+void plTerrainLayerPanel::Activate(plStringView sElement)
+{
+  plUInt8 uiLayer = 0;
+  if (ParseIndex(sElement, "Layers.Lock_", uiLayer))
+  {
+    m_pContext->SetLayerLocked(uiLayer, !m_pContext->IsLayerLocked(uiLayer));
+  }
+  else if (ParseIndex(sElement, "Layers.Row_", uiLayer))
+  {
+    m_pContext->SetLayer(uiLayer);
+    m_pContext->SetOp(plTerrainBrushOp::Paint);
+  }
+}
+
+void plTerrainLayerPanel::TerrainEditEventHandler(const plTerrainEditEvent& e)
+{
+  if (e.m_pContext != m_pContext)
+    return;
+
+  if (e.m_bHoverOnly)
+  {
+    PlaceCard();
+    return;
+  }
+
+  // a slider drag only changes numbers: rebuilding would take the slider away from under the mouse
+  if (ComputeLayout() != m_sLayout)
+    Rebuild();
+  else
+    WriteSliders();
+
+  RebuildCard();
+}
+
+void plTerrainLayerPanel::Poll()
+{
+  const plEditorUiContent* pShown = m_pContent;
+  if (FollowPanel() && m_pContent != pShown)
+  {
+    Rebuild();
+    RebuildCard();
+    return;
+  }
+
+  // the coverage changes with strokes and the height with the view
+  if (m_pContent != nullptr && ComputeLayout() != m_sLayout)
+    Rebuild();
+}
+
+void plTerrainLayerPanel::ReadSliders()
+{
+  if (m_pContent == nullptr || !m_pContent->IsReady() || !m_pContext->IsEditing() || m_fShownRadius < 0.0f)
+    return;
+
+  auto& board = m_pContent->GetSurface()->GetBlackboard();
+  const float fRadius = board.GetEntryValue("Layers.RadiusSlider", m_fShownRadius).ConvertTo<float>();
+  const float fStrength = board.GetEntryValue("Layers.StrengthSlider", m_fShownStrength).ConvertTo<float>();
+  const float fFalloff = board.GetEntryValue("Layers.SoftnessSlider", m_fShownFalloff).ConvertTo<float>();
+
+  if (fRadius != m_fShownRadius)
+  {
+    m_fShownRadius = fRadius;
+    m_pContext->SetRadius(SliderToRadius(fRadius));
+  }
+  if (fStrength != m_fShownStrength)
+  {
+    m_fShownStrength = fStrength;
+    m_pContext->SetStrength(fStrength);
+  }
+  if (fFalloff != m_fShownFalloff)
+  {
+    m_fShownFalloff = fFalloff;
+    m_pContext->SetFalloff(fFalloff);
+  }
+}
+
+void plTerrainLayerPanel::WriteSliders()
+{
+  if (m_pContent == nullptr || !m_pContent->IsReady())
+    return;
+
+  const plTerrainEditSettings& settings = m_pContext->GetSettings();
+  auto& board = m_pContent->GetSurface()->GetBlackboard();
+
+  m_fShownRadius = RadiusToSlider(settings.m_fRadius);
+  m_fShownStrength = settings.m_fStrength;
+  m_fShownFalloff = settings.m_fFalloff;
+
+  board.SetEntryValue("Layers.RadiusSlider", m_fShownRadius);
+  board.SetEntryValue("Layers.StrengthSlider", m_fShownStrength);
+  board.SetEntryValue("Layers.SoftnessSlider", m_fShownFalloff);
+  board.SetEntryValue("Layers.RadiusText", FormatRadius(settings.m_fRadius));
+  board.SetEntryValue("Layers.StrengthText", FormatPercent(settings.m_fStrength));
+  board.SetEntryValue("Layers.SoftnessText", FormatPercent(settings.m_fFalloff));
+}
+
+plString plTerrainLayerPanel::ComputeLayout() const
+{
+  const plTerrainEditSettings& s = m_pContext->GetSettings();
+
+  plStringBuilder sLayout;
+  sLayout.SetFormat("{}|{}|{}|{}|{}|{}|", m_pContext->IsEditing(), (int)s.m_Tab, (int)s.m_PaintOp, s.m_uiLayer, s.m_uiLockedLayers, m_pContext->GetBaseLayer());
+
+  if (m_pView != nullptr)
+    sLayout.AppendFormat("{}|", plMath::RoundToInt(m_pView->GetViewportSize().y));
+
+  plHybridArray<plUInt8, 32> layers;
+  m_pContext->GetPanelLayers(layers);
+  layers.PushBack(m_pContext->GetBaseLayer());
+  for (plUInt8 uiLayer : layers)
+  {
+    const plTerrainLayerInfo info = m_pContext->GetLayerInfo(uiLayer);
+    sLayout.AppendFormat("{}:{}:{}:{};", uiLayer, info.m_sName, info.m_sTexture, FormatShare(m_pContext->GetLayerShare(uiLayer)));
+  }
+
+  return sLayout;
+}
+
+void plTerrainLayerPanel::Rebuild()
+{
+  using namespace plEditorUi;
+
+  if (m_pContent == nullptr || !m_pContent->IsReady())
+    return;
+
+  m_sLayout = ComputeLayout();
+
+  const float fWidth = GetWidth(*m_pContext);
+  const plVec2 vView = m_pView != nullptr ? m_pView->GetViewportSize() : plVec2(1024.0f, 768.0f);
+  if (fWidth <= 0.0f || vView.x < fWidth + 120.0f)
+  {
+    m_pPanel->SetOverlayChild(*m_pContent, plRectFloat(0, 0, 0, 0), {});
+    return;
+  }
+
+  auto& board = m_pContent->GetSurface()->GetBlackboard();
+  const plTerrainEditSettings& s = m_pContext->GetSettings();
+  const plUInt8 uiBase = m_pContext->GetBaseLayer();
+
+  plHybridArray<plUInt8, 32> layers;
+  m_pContext->GetPanelLayers(layers);
+
+  // as many rows as fit above the brush sliders; the base row always shows
+  const float fBrushHeight = 1.0f + s_fHeaderHeight + 3 * s_fSliderRowHeight + s_fNoteHeight;
+  const float fRowsSpace = vView.y - s_fHeaderHeight - 2.0f * s_fRowsPadding - fBrushHeight - s_fBaseGap - s_fRowHeight;
+  const plUInt32 uiFit = static_cast<plUInt32>(plMath::Max(0.0f, (fRowsSpace + s_fRowGap) / (s_fRowHeight + s_fRowGap)));
+  const plUInt32 uiShown = plMath::Min(uiFit, layers.GetCount());
+
+  plUiPanel* pRoot = Panel();
+  pRoot->m_Color = Background();
+  pRoot->m_fBorderWidth = 1.0f;
+  pRoot->m_BorderColor = Line();
+
+  // header: "Layers" and the count
+  {
+    Label(pRoot, "Layers", 12.0f, 0.0f, 120.0f, s_fHeaderHeight, Muted(), FontSize - 1);
+
+    plStringBuilder sCount;
+    sCount.SetFormat(layers.GetCount() + 1 == 1 ? "{} layer" : "{} layers", layers.GetCount() + 1);
+    plUiText* pCount = Label(pRoot, sCount, fWidth - 132.0f, 0.0f, 120.0f, s_fHeaderHeight, Dim(), FontSize - 2);
+    pCount->m_HAlign = plUiTextHAlign::Right;
+
+    plUiPanel* pLine = Panel(pRoot);
+    Place(pLine, 0.0f, s_fHeaderHeight - 1.0f, fWidth, 1.0f);
+    pLine->m_Color = Line();
+  }
+
+  const float fRowWidth = fWidth - 2.0f * s_fRowsPadding;
+  const float fNameX = s_fRowPadding + s_fKeyColumn + s_fColumnGap + s_fThumbSize + s_fColumnGap;
+
+  auto buildRow = [&](plUInt8 uiLayer, plUInt32 uiKey, float y, bool bBase)
+  {
+    const plTerrainLayerInfo info = m_pContext->GetLayerInfo(uiLayer);
+    const bool bActive = !bBase && uiLayer == s.m_uiLayer && s.m_PaintOp == plTerrainBrushOp::Paint;
+    const bool bLocked = !bBase && m_pContext->IsLayerLocked(uiLayer);
+    const float fShare = m_pContext->GetLayerShare(uiLayer);
+
+    plStringBuilder sRow, sLock, sThumb, sTip;
+    sRow.SetFormat("Layers.Row_{}", uiLayer);
+    sLock.SetFormat("Layers.Lock_{}", uiLayer);
+    sThumb.SetFormat("Layers.Thumb_{}", uiLayer);
+
+    // the base row is not a button: it is painted with Erase (Ctrl)
+    plUiElement* pRow = nullptr;
+    if (bBase)
+    {
+      plUiPanel* pPanel = Panel(pRoot);
+      pPanel->m_Color = plColorGammaUB(0, 0, 0, 0);
+      pRow = pPanel;
+    }
+    else
+    {
+      plUiButton* pButton = Button(pRoot, {}, sRow);
+      pButton->ClearChildren();
+      pButton->m_Color = bActive ? Selection() : plColorGammaUB(0, 0, 0, 0);
+      pButton->m_HoverColor = bActive ? Selection() : Raised();
+      pButton->m_PressedColor = pButton->m_HoverColor;
+      pButton->m_vCornerRadius = plVec4(5);
+      pButton->m_hStyle = GetGhostStyle();
+      if (bActive)
+      {
+        pButton->m_fBorderWidth = 1.0f;
+        pButton->m_BorderColor = Accent();
+      }
+      pRow = pButton;
+
+      if (uiKey > 0)
+        sTip.SetFormat("Paint {} (slot {}, key {})", info.m_sName, uiLayer, uiKey);
+      else
+        sTip.SetFormat("Paint {} (slot {})", info.m_sName, uiLayer);
+      SetToolTip(board, sRow, sTip);
+    }
+    Place(pRow, s_fRowsPadding, y, fRowWidth, s_fRowHeight);
+
+    if (uiKey > 0)
+    {
+      plStringBuilder sKey;
+      sKey.SetFormat("{}", uiKey);
+      BuildKeyCap(pRow, sKey, s_fRowPadding, (s_fRowHeight - s_fKeyHeight) * 0.5f);
+    }
+
+    BuildThumbnail(pRow, info, s_fRowPadding + s_fKeyColumn + s_fColumnGap, (s_fRowHeight - s_fThumbSize) * 0.5f, s_fThumbSize, board, sThumb);
+
+    const float fNameWidth = fRowWidth - fNameX - s_fColumnGap - s_fLockSize - s_fRowPadding;
+    plUiText* pName = Label(pRow, info.m_sName, fNameX, 7.0f, fNameWidth, 18.0f, bActive ? Foreground() : plColorGammaUB(Foreground().r, Foreground().g, Foreground().b, 220), FontSize);
+    pName->m_hFont = GetStrongFont();
+
+    plStringBuilder sDetail;
+    if (bBase)
+      sDetail.SetFormat("Base \xC2\xB7 unpainted ground \xC2\xB7 {}", FormatShare(fShare));
+    else
+      sDetail.SetFormat("Slot {} \xC2\xB7 {}", uiLayer, FormatShare(fShare));
+    Label(pRow, sDetail, fNameX, 25.0f, fNameWidth + (bBase ? s_fLockSize + s_fColumnGap : 0.0f), 14.0f, Muted(), FontSize - 2);
+
+    // coverage bar
+    plUiPanel* pTrack = Panel(pRow);
+    Place(pTrack, fNameX, 42.0f, fNameWidth, 3.0f);
+    pTrack->m_Color = Raised();
+    pTrack->m_vCornerRadius = plVec4(1.5f);
+    if (fShare > 0.0f)
+    {
+      plUiPanel* pFill = Panel(pTrack);
+      Place(pFill, 0.0f, 0.0f, plMath::Max(2.0f, fNameWidth * plMath::Min(fShare, 1.0f)), 3.0f);
+      pFill->m_Color = Accent();
+      pFill->m_vCornerRadius = plVec4(1.5f);
+    }
+
+    if (!bBase)
+    {
+      // a sibling over the row's right end, so the lock is its own button
+      plUiButton* pLock = IconButton(pRoot, bLocked ? Icon::Locked : Icon::Unlocked, sLock);
+      Place(pLock, s_fRowsPadding + fRowWidth - s_fRowPadding - s_fLockSize, y + (s_fRowHeight - s_fLockSize) * 0.5f, s_fLockSize, s_fLockSize);
+      for (plUiElement* pChild : pLock->m_Children)
+      {
+        if (plUiVisualElement* pVisual = plDynamicCast<plUiVisualElement*>(pChild))
+          pVisual->m_Color = bLocked ? Accent() : Dim();
+      }
+
+      sTip.SetFormat(bLocked ? "{} is locked: painting other layers keeps its weight. Click to unlock" : "Lock {}: painting other layers keeps its weight", info.m_sName);
+      SetToolTip(board, sLock, sTip);
+    }
+  };
+
+  float y = s_fHeaderHeight + s_fRowsPadding;
+  for (plUInt32 i = 0; i < uiShown; ++i)
+  {
+    buildRow(layers[i], i < s_uiKeyRows ? i + 1 : 0, y, false);
+    y += s_fRowHeight + s_fRowGap;
+  }
+
+  if (uiShown < layers.GetCount())
+  {
+    plStringBuilder sMore;
+    sMore.SetFormat("{} more layers do not fit", layers.GetCount() - uiShown);
+    Label(pRoot, sMore, s_fRowsPadding + s_fRowPadding, y, fRowWidth, 16.0f, Dim(), FontSize - 2);
+    y += 16.0f;
+  }
+
+  // the base layer last, under a line
+  {
+    plUiPanel* pLine = Panel(pRoot);
+    Place(pLine, s_fRowsPadding, y + s_fBaseGap * 0.5f, fRowWidth, 1.0f);
+    pLine->m_Color = Line();
+    y += s_fBaseGap;
+    buildRow(uiBase, 0, y, true);
+    y += s_fRowHeight + s_fRowsPadding;
+  }
+
+  // the brush
+  {
+    plUiPanel* pLine = Panel(pRoot);
+    Place(pLine, 0.0f, y, fWidth, 1.0f);
+    pLine->m_Color = Line();
+    y += 1.0f;
+
+    Label(pRoot, "Brush", 12.0f, y, 120.0f, s_fHeaderHeight, Muted(), FontSize - 1);
+    y += s_fHeaderHeight;
+
+    struct SliderDesc
+    {
+      const char* m_szLabel;
+      const char* m_szValue;
+      const char* m_szText;
+      const char* m_szTooltip;
+    };
+
+    const SliderDesc sliders[] = {
+      {"Radius", "Layers.RadiusSlider", "Layers.RadiusText", "The brush radius in metres ([ and ], Ctrl+wheel)"},
+      {"Strength", "Layers.StrengthSlider", "Layers.StrengthText", "How much one dab paints (Shift+[ and Shift+], Shift+wheel)"},
+      {"Softness", "Layers.SoftnessSlider", "Layers.SoftnessText", "0 % paints the whole circle fully; 100 % fades from the centre to the edge"},
+    };
+
+    constexpr float fLabelWidth = 64.0f;
+    constexpr float fValueWidth = 44.0f;
+    const float fSliderWidth = fWidth - 24.0f - fLabelWidth - fValueWidth - 16.0f;
+
+    for (const SliderDesc& desc : sliders)
+    {
+      Label(pRoot, desc.m_szLabel, 12.0f, y, fLabelWidth, s_fSliderRowHeight, Muted(), FontSize - 1);
+
+      plUiSlider* pSlider = PL_DEFAULT_NEW(plUiSlider);
+      pRoot->m_Children.PushBack(pSlider);
+      pSlider->m_sName = desc.m_szValue;
+      Place(pSlider, 12.0f + fLabelWidth + 8.0f, y + s_fSliderRowHeight * 0.5f - 4.0f, fSliderWidth, 8.0f);
+      pSlider->m_fMin = 0.0f;
+      pSlider->m_fMax = 1.0f;
+      pSlider->m_sValueBinding = desc.m_szValue;
+      pSlider->m_Color = Raised();
+      pSlider->m_FillColor = Accent();
+      pSlider->m_HandleColor = Foreground();
+      pSlider->m_vCornerRadius = plVec4(4);
+      SetToolTip(board, desc.m_szValue, desc.m_szTooltip);
+
+      plUiText* pValue = Text(pRoot, "", desc.m_szText);
+      Place(pValue, fWidth - 12.0f - fValueWidth, y, fValueWidth, s_fSliderRowHeight);
+      pValue->m_hFont = GetCodeFont();
+      pValue->m_uiFontSize = FontSize - 2;
+      pValue->m_Color = Foreground();
+      pValue->m_HAlign = plUiTextHAlign::Right;
+
+      y += s_fSliderRowHeight;
+    }
+
+    plUiText* pNote = Label(pRoot, "Click a row or press 1 to 8 to paint with it. A locked layer keeps its weight while you paint others.", 12.0f, y + 4.0f, fWidth - 24.0f, s_fNoteHeight - 8.0f, Dim(), FontSize - 2);
+    pNote->m_bWrap = true;
+    pNote->m_Overflow = plUiTextOverflow::Clip;
+  }
+
+  m_pContent->SetDocument(Finish(pRoot));
+  WriteSliders();
+
+  const plRectFloat rect(vView.x - fWidth, 0.0f, fWidth, vView.y);
+  const plRectFloat cover(0.0f, 0.0f, fWidth, vView.y);
+  m_pPanel->SetOverlayChild(*m_pContent, rect, plArrayPtr<const plRectFloat>(&cover, 1));
+}
+
+void plTerrainLayerPanel::RebuildCard()
+{
+  using namespace plEditorUi;
+
+  if (m_pCard == nullptr || !m_pCard->IsReady())
+    return;
+
+  plHybridArray<plUInt8, 3> layers;
+  plHybridArray<float, 3> shares;
+  bool bHole = false;
+  m_pContext->GetUnderBrush(layers, shares, bHole);
+
+  const bool bShow = GetWidth(*m_pContext) > 0.0f && (bHole || !layers.IsEmpty());
+
+  plStringBuilder sLayout;
+  sLayout.SetFormat("{}|{}|", bShow, bHole);
+  for (plUInt32 i = 0; i < layers.GetCount(); ++i)
+    sLayout.AppendFormat("{}:{}:{};", layers[i], m_pContext->GetLayerInfo(layers[i]).m_sName, plMath::RoundToInt(shares[i] * 100.0f));
+
+  if (sLayout != m_sCardLayout)
+  {
+    m_sCardLayout = sLayout;
+
+    const plUInt32 uiLines = bHole ? 1 : layers.GetCount();
+    m_vCardSize = bShow ? plVec2(s_fCardWidth, 8.0f + 16.0f + uiLines * s_fCardLineHeight + 6.0f) : plVec2::MakeZero();
+
+    plUiPanel* pRoot = Panel();
+    pRoot->m_Color = Background();
+    pRoot->m_fBorderWidth = 1.0f;
+    pRoot->m_BorderColor = Line();
+    pRoot->m_vCornerRadius = plVec4(6);
+
+    Label(pRoot, "Under the brush", 8.0f, 6.0f, s_fCardWidth - 16.0f, 16.0f, Dim(), FontSize - 3);
+
+    float y = 6.0f + 16.0f;
+    if (bHole)
+    {
+      Label(pRoot, "A hole: no ground here", 8.0f, y, s_fCardWidth - 16.0f, s_fCardLineHeight, Foreground(), FontSize - 2);
+    }
+
+    for (plUInt32 i = 0; i < layers.GetCount(); ++i)
+    {
+      const plTerrainLayerInfo info = m_pContext->GetLayerInfo(layers[i]);
+
+      plUiPanel* pSwatch = Panel(pRoot);
+      Place(pSwatch, 8.0f, y + (s_fCardLineHeight - 10.0f) * 0.5f, 10.0f, 10.0f);
+      pSwatch->m_Color = info.m_Swatch;
+      pSwatch->m_vCornerRadius = plVec4(2);
+      pSwatch->m_bContentEdge = true;
+
+      Label(pRoot, info.m_sName, 24.0f, y, s_fCardWidth - 24.0f - 48.0f, s_fCardLineHeight, Foreground(), FontSize - 2);
+
+      plUiText* pPercent = Label(pRoot, FormatPercent(shares[i]), s_fCardWidth - 8.0f - 40.0f, y, 40.0f, s_fCardLineHeight, Muted(), FontSize - 2);
+      pPercent->m_hFont = GetCodeFont();
+      pPercent->m_HAlign = plUiTextHAlign::Right;
+
+      y += s_fCardLineHeight;
+    }
+
+    m_pCard->SetDocument(Finish(pRoot));
+  }
+
+  PlaceCard();
+}
+
+void plTerrainLayerPanel::PlaceCard()
+{
+  if (m_pCard == nullptr || m_pPanel == nullptr || m_pView == nullptr)
+    return;
+
+  // only over the view the cursor is in, beside it so it never sits under the cursor
+  const bool bHere = m_pContext->GetHoverView() == m_pView && m_vCardSize.x > 0.0f && GetWidth(*m_pContext) > 0.0f;
+  if (!bHere)
+  {
+    m_pPanel->SetOverlayChild(*m_pCard, plRectFloat(0, 0, 0, 0), {});
+    return;
+  }
+
+  const plVec2 vView = m_pView->GetViewportSize();
+  const float fRight = vView.x - GetWidth(*m_pContext);
+  const plVec2 vMouse = m_pContext->GetMousePosition();
+
+  float x = vMouse.x + s_fCardOffset;
+  float y = vMouse.y + s_fCardOffset;
+  if (x + m_vCardSize.x > fRight - 4.0f)
+    x = vMouse.x - s_fCardOffset - m_vCardSize.x;
+  if (y + m_vCardSize.y > vView.y - 4.0f)
+    y = vMouse.y - s_fCardOffset - m_vCardSize.y;
+
+  const plRectFloat cover(0.0f, 0.0f, m_vCardSize.x, m_vCardSize.y);
+  m_pPanel->SetOverlayChild(*m_pCard, plRectFloat(plMath::Max(0.0f, x), plMath::Max(0.0f, y), m_vCardSize.x, m_vCardSize.y), plArrayPtr<const plRectFloat>(&cover, 1));
+}

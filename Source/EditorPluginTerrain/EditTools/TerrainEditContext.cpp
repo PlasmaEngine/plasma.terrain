@@ -147,6 +147,7 @@ void plTerrainEditSettings::Load()
   m_fFalloff = FloatSetting("TerrainEdit.Falloff", 0.5f, 0.0f, 1.0f);
   m_fNoiseScale = FloatSetting("TerrainEdit.NoiseScale", 16.0f, 1.0f, 1024.0f);
   m_uiLayer = static_cast<plUInt8>(plMath::Clamp(IntSetting("TerrainEdit.Layer", 1), 0, 254));
+  m_uiLockedLayers = static_cast<plUInt32>(IntSetting("TerrainEdit.LockedLayers", 0));
   m_bShowLayer = plEditorUi::LoadSetting("TerrainEdit.ShowLayer") == "1";
 }
 
@@ -161,6 +162,7 @@ void plTerrainEditSettings::Save() const
   SaveNumber("TerrainEdit.Falloff", m_fFalloff);
   SaveNumber("TerrainEdit.NoiseScale", m_fNoiseScale);
   SaveNumber("TerrainEdit.Layer", m_uiLayer);
+  SaveNumber("TerrainEdit.LockedLayers", static_cast<plInt32>(m_uiLockedLayers));
   plEditorUi::SaveSetting("TerrainEdit.ShowLayer", m_bShowLayer ? "1" : "0");
 }
 
@@ -244,10 +246,11 @@ void plTerrainEditContext::Update()
     Refresh();
 }
 
-void plTerrainEditContext::Broadcast()
+void plTerrainEditContext::Broadcast(bool bHoverOnly)
 {
   plTerrainEditEvent e;
   e.m_pContext = this;
+  e.m_bHoverOnly = bHoverOnly;
   s_Events.Broadcast(e);
 }
 
@@ -538,6 +541,65 @@ void plTerrainEditContext::GetLayerCoverage(plDynamicArray<plUInt8>& out_layers,
   }
 }
 
+float plTerrainEditContext::GetLayerShare(plUInt8 uiLayer) const
+{
+  for (plUInt32 i = 0; i < m_CoverageLayers.GetCount(); ++i)
+  {
+    if (m_CoverageLayers[i] == uiLayer)
+      return m_CoverageShares[i];
+  }
+  return 0.0f;
+}
+
+void plTerrainEditContext::GetPanelLayers(plDynamicArray<plUInt8>& out_layers) const
+{
+  out_layers.Clear();
+
+  const plUInt8 uiBase = GetBaseLayer();
+  const plUInt32 uiCount = m_pLayerSource != nullptr ? m_pLayerSource->GetLayerCount() : 32;
+
+  bool bAnyNamed = false;
+  plUInt8 uiFirstFree = 255;
+  for (plUInt32 i = 0; i < uiCount; ++i)
+  {
+    const plUInt8 uiLayer = static_cast<plUInt8>(i);
+    if (uiLayer == uiBase)
+      continue;
+
+    const bool bNamed = m_pLayerSource != nullptr && !m_pLayerSource->GetLayer(uiLayer).m_sTexture.IsEmpty();
+    bAnyNamed |= bNamed;
+
+    if (bNamed || GetLayerShare(uiLayer) > 0.0f || uiLayer == m_Settings.m_uiLayer)
+      out_layers.PushBack(uiLayer);
+    else if (uiFirstFree == 255)
+      uiFirstFree = uiLayer;
+  }
+
+  // a material that names no layers still offers an unpainted one, so there is always a new layer to start
+  if (!bAnyNamed && uiFirstFree != 255)
+  {
+    out_layers.PushBack(uiFirstFree);
+    out_layers.Sort();
+  }
+}
+
+bool plTerrainEditContext::IsLayerLocked(plUInt8 uiLayer) const
+{
+  return uiLayer < 32 && uiLayer != GetBaseLayer() && (m_Settings.m_uiLockedLayers & (1u << uiLayer)) != 0;
+}
+
+void plTerrainEditContext::SetLayerLocked(plUInt8 uiLayer, bool bLocked)
+{
+  if (uiLayer >= 32)
+    return;
+
+  if (bLocked)
+    m_Settings.m_uiLockedLayers |= (1u << uiLayer);
+  else
+    m_Settings.m_uiLockedLayers &= ~(1u << uiLayer);
+  Notify();
+}
+
 //////////////////////////////////////////////////////////////////////////
 // layers
 
@@ -581,15 +643,19 @@ plUInt8 plTerrainEditContext::GetBaseLayer() const
   return (pReference != nullptr && pReference->m_pTile != nullptr) ? pReference->m_pTile->m_uiBaseLayer : 0;
 }
 
-plString plTerrainEditContext::ComputeUnderBrush() const
+void plTerrainEditContext::GetUnderBrush(plDynamicArray<plUInt8>& out_layers, plDynamicArray<float>& out_shares, bool& out_bHole) const
 {
+  out_layers.Clear();
+  out_shares.Clear();
+  out_bHole = false;
+
   if (!m_Hover.m_bValid)
-    return {};
+    return;
 
   float fHeight = 0.0f;
   plUInt32 uiTile = plInvalidIndex;
   if (!m_TileSet.SampleHeight(m_Hover.m_vPosition.GetAsVec2(), fHeight, &uiTile))
-    return {};
+    return;
 
   const Target* pTarget = nullptr;
   for (const Target& target : m_Targets)
@@ -598,7 +664,7 @@ plString plTerrainEditContext::ComputeUnderBrush() const
       pTarget = &target;
   }
   if (pTarget == nullptr)
-    return {};
+    return;
 
   // the vertex nearest the brush centre
   const plTerrainTileData& data = pTarget->m_pTile->m_Data;
@@ -608,16 +674,19 @@ plString plTerrainEditContext::ComputeUnderBrush() const
   const plUInt32 uiX = static_cast<plUInt32>(plMath::Clamp(plMath::Round(vLocal.x), 0.0f, static_cast<float>(uiLast)));
   const plUInt32 uiY = static_cast<plUInt32>(plMath::Clamp(plMath::Round(vLocal.y), 0.0f, static_cast<float>(uiLast)));
 
-  plStringBuilder s;
   if (!data.HasLayers())
   {
-    s.SetFormat("{} 100 %", GetLayerInfo(pTarget->m_pTile->m_uiBaseLayer).m_sName);
-    return s;
+    out_layers.PushBack(pTarget->m_pTile->m_uiBaseLayer);
+    out_shares.PushBack(1.0f);
+    return;
   }
 
   const plUInt64 uiPacked = data.GetLayers(uiX, uiY);
   if (plTerrainTileData::IsHole(uiPacked))
-    return "a hole";
+  {
+    out_bHole = true;
+    return;
+  }
 
   plUInt8 indices[3], weights[3];
   plTerrainTileData::UnpackLayers(uiPacked, indices, weights);
@@ -626,7 +695,7 @@ plString plTerrainEditContext::ComputeUnderBrush() const
   for (plUInt32 i = 0; i < 3; ++i)
     uiTotal += weights[i];
   if (uiTotal == 0)
-    return {};
+    return;
 
   // strongest first
   plUInt32 order[3] = {0, 1, 2};
@@ -638,13 +707,31 @@ plString plTerrainEditContext::ComputeUnderBrush() const
   {
     if (weights[o] == 0)
       continue;
+    out_layers.PushBack(indices[o]);
+    out_shares.PushBack(static_cast<float>(weights[o]) / uiTotal);
+  }
+}
+
+plString plTerrainEditContext::ComputeUnderBrush() const
+{
+  plHybridArray<plUInt8, 3> layers;
+  plHybridArray<float, 3> shares;
+  bool bHole = false;
+  GetUnderBrush(layers, shares, bHole);
+
+  if (bHole)
+    return "a hole";
+
+  plStringBuilder s;
+  for (plUInt32 i = 0; i < layers.GetCount(); ++i)
+  {
     // rounded to 5 %, so the line does not change at every step of the mouse
-    const plUInt32 uiPercent = static_cast<plUInt32>(plMath::Round(weights[o] * 20.0f / uiTotal)) * 5;
+    const plUInt32 uiPercent = static_cast<plUInt32>(plMath::Round(shares[i] * 20.0f)) * 5;
     if (uiPercent == 0)
       continue;
     if (!s.IsEmpty())
       s.Append(" \xC2\xB7 ");
-    s.AppendFormat("{} {} %", GetLayerInfo(indices[o]).m_sName, uiPercent);
+    s.AppendFormat("{} {} %", GetLayerInfo(layers[i]).m_sName, uiPercent);
   }
   return s;
 }
@@ -695,6 +782,9 @@ plTerrainBrushStamp plTerrainEditContext::MakeStamp(const plVec2& vCenter, plTer
   stamp.m_fTargetHeight = m_fStrokeTarget;
   stamp.m_fNoiseScale = m_Settings.m_fNoiseScale;
   stamp.m_uiLayer = m_Settings.m_uiLayer;
+  // the base layer is what Erase paints; a lock on it is left over from another terrain
+  const plUInt8 uiBase = GetBaseLayer();
+  stamp.m_uiLockedLayers = m_Settings.m_uiLockedLayers & (uiBase < 32 ? ~(1u << uiBase) : ~0u);
   return stamp;
 }
 
@@ -1234,12 +1324,13 @@ plEditorInput plTerrainEditContext::DoMouseMoveEvent(const plEditorInputEvent& e
   }
 
   m_bSlotValid = false;
+  m_pHoverView = GetOwnerView();
   m_Hover = Raycast(m_vMouse);
 
   if (m_bStroke)
     ContinueStroke(m_Hover);
 
-  // the Paint tab names the layers under the brush
+  // the Paint tab names the layers under the brush, on a card that follows the cursor
   if (m_Settings.m_Tab == plTerrainEditTab::Paint)
   {
     const plString sUnderBrush = ComputeUnderBrush();
@@ -1248,6 +1339,10 @@ plEditorInput plTerrainEditContext::DoMouseMoveEvent(const plEditorInputEvent& e
       m_sUnderBrush = sUnderBrush;
       UpdateInfoText();
       Broadcast();
+    }
+    else
+    {
+      Broadcast(true);
     }
   }
 
@@ -1345,18 +1440,29 @@ plEditorInput plTerrainEditContext::DoKeyPressEvent(const plEditorInputEvent& e)
       break;
   }
 
+  // the Paint tab: 1 to 8 pick the layer panel's rows, and Paint with it
+  if (m_Settings.m_Tab == plTerrainEditTab::Paint && uiLetter >= '1' && uiLetter <= '8')
+  {
+    plHybridArray<plUInt8, 32> layers;
+    GetPanelLayers(layers);
+    const plUInt32 uiRow = uiLetter - '1';
+    if (uiRow >= layers.GetCount())
+      return plEditorInput::MayBeHandledByOthers;
+
+    m_Settings.m_uiLayer = layers[uiRow];
+    SetOp(plTerrainBrushOp::Paint);
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
   // 1 to 5: the brushes of the tab
   if (uiLetter >= '1' && uiLetter <= '5')
   {
     const plUInt32 uiIndex = uiLetter - '1';
     static const plTerrainBrushOp::Enum s_Sculpt[] = {plTerrainBrushOp::Raise, plTerrainBrushOp::Lower, plTerrainBrushOp::Smooth, plTerrainBrushOp::Flatten, plTerrainBrushOp::Noise};
-    static const plTerrainBrushOp::Enum s_Paint[] = {plTerrainBrushOp::Paint, plTerrainBrushOp::Erase};
     static const plTerrainBrushOp::Enum s_Holes[] = {plTerrainBrushOp::Hole, plTerrainBrushOp::FillHole};
 
     if (m_Settings.m_Tab == plTerrainEditTab::Sculpt)
       SetOp(s_Sculpt[uiIndex]);
-    else if (m_Settings.m_Tab == plTerrainEditTab::Paint && uiIndex < 2)
-      SetOp(s_Paint[uiIndex]);
     else if (m_Settings.m_Tab == plTerrainEditTab::Holes && uiIndex < 2)
       SetOp(s_Holes[uiIndex]);
     else

@@ -101,14 +101,21 @@ void plTerrainDirtyRect::Add(const plTerrainDirtyRect& other)
   Add(other.m_uiMaxX, other.m_uiMaxY);
 }
 
-plUInt64 plTerrainAddLayer(plUInt64 uiPacked, plUInt8 uiLayer, float fAmount)
+plUInt64 plTerrainAddLayer(plUInt64 uiPacked, plUInt8 uiLayer, float fAmount, plUInt32 uiLockedLayers)
 {
   if (plTerrainTileData::IsHole(uiPacked) || fAmount <= 0.0f)
     return uiPacked;
 
   Slots s = Unpack(uiPacked);
 
-  // the slot that holds the layer, else the weakest one is given to it
+  bool bLocked[3] = {false, false, false};
+  for (plUInt32 i = 0; i < 3; ++i)
+  {
+    const plUInt8 uiIndex = s.m_Index[i];
+    bLocked[i] = s.m_Weight[i] > 0 && uiIndex != uiLayer && uiIndex < 32 && (uiLockedLayers & (1u << uiIndex)) != 0;
+  }
+
+  // the slot that holds the layer, else the weakest unlocked one is given to it
   plUInt32 k = 3;
   for (plUInt32 i = 0; i < 3; ++i)
     if (s.m_Index[i] == uiLayer && s.m_Weight[i] > 0)
@@ -116,38 +123,52 @@ plUInt64 plTerrainAddLayer(plUInt64 uiPacked, plUInt8 uiLayer, float fAmount)
 
   if (k == 3)
   {
-    k = 0;
-    for (plUInt32 i = 1; i < 3; ++i)
-      if (s.m_Weight[i] < s.m_Weight[k])
+    for (plUInt32 i = 0; i < 3; ++i)
+      if (!bLocked[i] && (k == 3 || s.m_Weight[i] < s.m_Weight[k]))
         k = i;
+
+    if (k == 3)
+      return uiPacked; // every slot holds a locked layer
 
     s.m_Index[k] = uiLayer;
     s.m_Weight[k] = 0;
   }
 
   float w[3];
-  for (plUInt32 i = 0; i < 3; ++i)
-    w[i] = s.m_Weight[i] / 255.0f;
-
-  w[k] = plMath::Min(1.0f, w[k] + fAmount);
-
-  // the other layers share what is left, in their current proportion
-  const float fRest = w[(k + 1) % 3] + w[(k + 2) % 3];
-  const float fLeft = 1.0f - w[k];
+  float fLocked = 0.0f;
   for (plUInt32 i = 0; i < 3; ++i)
   {
-    if (i != k)
+    w[i] = s.m_Weight[i] / 255.0f;
+    if (bLocked[i])
+      fLocked += w[i];
+  }
+
+  const float fFree = plMath::Max(0.0f, 1.0f - fLocked);
+  w[k] = plMath::Min(fFree, w[k] + fAmount);
+
+  // the other unlocked layers share what is left, in their current proportion
+  float fRest = 0.0f;
+  for (plUInt32 i = 0; i < 3; ++i)
+    if (i != k && !bLocked[i])
+      fRest += w[i];
+
+  const float fLeft = fFree - w[k];
+  for (plUInt32 i = 0; i < 3; ++i)
+  {
+    if (i != k && !bLocked[i])
       w[i] = fRest > 0.0f ? w[i] * fLeft / fRest : 0.0f;
   }
 
-  // a vertex that had no weight at all takes the layer fully
+  // nothing else unlocked to share with: the layer takes all that is free
   if (fRest <= 0.0f)
-    w[k] = 1.0f;
+    w[k] = fFree;
 
   plUInt32 uiSum = 0;
   for (plUInt32 i = 0; i < 3; ++i)
   {
-    s.m_Weight[i] = static_cast<plUInt8>(plMath::Clamp(w[i] * 255.0f + 0.5f, 0.0f, 255.0f));
+    // locked layers keep their exact weight
+    if (!bLocked[i])
+      s.m_Weight[i] = static_cast<plUInt8>(plMath::Clamp(w[i] * 255.0f + 0.5f, 0.0f, 255.0f));
     uiSum += s.m_Weight[i];
   }
 
@@ -288,10 +309,10 @@ plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTile
         switch (op)
         {
           case plTerrainBrushOp::Paint:
-            uiNew = plTerrainAddLayer(uiOld, stamp.m_uiLayer, fEffect);
+            uiNew = plTerrainAddLayer(uiOld, stamp.m_uiLayer, fEffect, stamp.m_uiLockedLayers);
             break;
           case plTerrainBrushOp::Erase:
-            uiNew = plTerrainAddLayer(uiOld, stamp.m_uiBaseLayer, fEffect);
+            uiNew = plTerrainAddLayer(uiOld, stamp.m_uiBaseLayer, fEffect, stamp.m_uiLockedLayers);
             break;
           case plTerrainBrushOp::Hole:
             if (w >= 0.5f)
