@@ -168,6 +168,9 @@ public:
   /// Opens the ring around the brush in the view the cursor is over; false where there is no brush.
   bool OpenRing();
 
+  /// Opens the ring at a position of a view (logical units), for automation; false outside the Paint tab.
+  bool OpenRingAt(plEngineViewWidget* pView, const plVec2& vPosition);
+
   /// Paints with a ring entry's layer (Erase for the base layer). The ring stays open.
   void PickRingLayer(plUInt8 uiLayer);
 

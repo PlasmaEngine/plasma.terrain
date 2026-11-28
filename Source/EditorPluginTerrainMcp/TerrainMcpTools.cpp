@@ -1,6 +1,8 @@
 #include <EditorPluginTerrainMcp/EditorPluginTerrainMcpPCH.h>
 
 #include <EditorFramework/Document/GameObjectDocument.h>
+#include <EditorFramework/DocumentWindow/EngineDocumentWindow.h>
+#include <EditorFramework/DocumentWindow/EngineViewWidget.h>
 #include <EditorPluginTerrain/Dialogs/TerrainDialogs.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditTool.h>
 #include <plEditorPluginPlasmaMcp/McpTools/McpTool.h>
@@ -141,9 +143,15 @@ void plMcpTerrainTool::GetSupportedTools(plDynamicArray<plMcpToolDesc>& out_tool
     plMcpToolDesc& d = out_tools.ExpandAndGetRef();
     d.m_sName = "terrain_layers";
     d.m_sDescription = "The paint layers as the Terrain mode shows them: for the layer Paint adds, the tiles' base layer and every layer painted on the "
-                       "tiles in view, the layer index, its name and swatch colour (from the terrain material) and its share of the vertices. "
-                       "Starts the Terrain mode.";
-    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(},"required":["document"]})";
+                       "tiles in view, the layer index, its name and swatch colour (from the terrain material) and its share of the vertices; the "
+                       "layer panel's rows (key, lock, share) and whether it is collapsed; the quick-pick ring's state and entries; the brush. "
+                       "Optionally does what the panel and the ring do first: lock or unlock a layer, collapse or expand the panel, open the ring, "
+                       "pick a layer in it, close it or cancel it (which takes back the brush changes made while it was open). Starts the Terrain mode.";
+    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,)"
+                       R"("lock":{"type":"number","description":"Layer index to lock"},"unlock":{"type":"number","description":"Layer index to unlock"},)"
+                       R"("collapsed":{"type":"boolean","description":"Collapse the layer panel to a tab, or expand it"},)"
+                       R"("ring":{"type":"string","enum":["open","close","cancel"],"description":"Open the ring in the hovered view's middle, close it, or cancel it"},)"
+                       R"("pick":{"type":"number","description":"Layer index to pick in the open ring; the base layer picks Erase"}},"required":["document"]})";
   }
 }
 
@@ -277,11 +285,47 @@ void plMcpTerrainTool::AddTile(plGameObjectDocument* pDocument, const plVariantD
 
 void plMcpTerrainTool::Layers(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)
 {
-  PL_IGNORE_UNUSED(args);
-
   plTerrainEditContext* pContext = GetContext(pDocument, out_result);
   if (pContext == nullptr)
     return;
+
+  // what the layer panel and the ring do on a click, before the state is read
+  if (const plVariant* p = args.GetValue("lock"))
+    pContext->SetLayerLocked(static_cast<plUInt8>(p->ConvertTo<plUInt32>()), true);
+  if (const plVariant* p = args.GetValue("unlock"))
+    pContext->SetLayerLocked(static_cast<plUInt8>(p->ConvertTo<plUInt32>()), false);
+  if (const plVariant* p = args.GetValue("collapsed"))
+    pContext->SetLayerPanelCollapsed(p->ConvertTo<bool>());
+
+  const plString sRing = GetString(args, "ring");
+  if (sRing == "open" && !pContext->IsRingOpen())
+  {
+    plEngineViewWidget* pView = plEngineViewWidget::GetEngineShellHoveredView();
+    if (pView == nullptr && !pContext->GetOwnerWindow()->GetViewWidgets().IsEmpty())
+      pView = pContext->GetOwnerWindow()->GetViewWidgets()[0];
+
+    pContext->SetTab(plTerrainEditTab::Paint);
+    if (pView == nullptr || !pContext->OpenRingAt(pView, pView->GetViewportSize() * 0.5f))
+    {
+      out_result.SetError("The ring did not open: no view in the Paint tab.");
+      return;
+    }
+  }
+
+  if (const plVariant* p = args.GetValue("pick"))
+  {
+    if (!pContext->IsRingOpen())
+    {
+      out_result.SetError("'pick' needs the ring open (ring: open).");
+      return;
+    }
+    pContext->PickRingLayer(static_cast<plUInt8>(p->ConvertTo<plUInt32>()));
+  }
+
+  if (sRing == "close")
+    pContext->CloseRing(false, false);
+  else if (sRing == "cancel")
+    pContext->CloseRing(false, true);
 
   auto appendLayer = [&](plStringBuilder& s, plUInt8 uiLayer, float fShare)
   {
@@ -316,7 +360,38 @@ void plMcpTerrainTool::Layers(plGameObjectDocument* pDocument, const plVariantDi
       s.Append(",");
     appendLayer(s, layers[i], shares[i]);
   }
-  s.Append("]}");
+  s.Append("]");
+
+  // the layer panel: its rows in order, with their keys and locks, the base row last
+  const plTerrainEditSettings& settings = pContext->GetSettings();
+  plHybridArray<plUInt8, 32> rows;
+  pContext->GetPanelLayers(rows);
+  s.AppendFormat(R"(,"op":"{}","panel":{"collapsed":{},"rows":[)", settings.m_PaintOp == plTerrainBrushOp::Erase ? "erase" : "paint", settings.m_bLayerPanelCollapsed ? "true" : "false");
+  for (plUInt32 i = 0; i < rows.GetCount(); ++i)
+  {
+    if (i > 0)
+      s.Append(",");
+    s.AppendFormat(R"({"index":{},"key":{},"locked":{},"share":{}})", rows[i], i < 8 ? i + 1 : 0, pContext->IsLayerLocked(rows[i]) ? "true" : "false", plArgF(pContext->GetLayerShare(rows[i]), 4));
+  }
+  s.AppendFormat(R"(],"base":{}})", pContext->GetBaseLayer());
+
+  // the ring
+  s.AppendFormat(R"(,"ring":{"open":{})", pContext->IsRingOpen() ? "true" : "false");
+  if (pContext->IsRingOpen())
+  {
+    plHybridArray<plUInt8, 12> entries;
+    pContext->GetRingLayers(entries);
+    s.AppendFormat(R"(,"center":[{},{}],"entries":[)", plArgF(pContext->GetRingCenter().x, 1), plArgF(pContext->GetRingCenter().y, 1));
+    for (plUInt32 i = 0; i < entries.GetCount(); ++i)
+    {
+      const plVec2 vOffset = plTerrainEditContext::GetRingEntryOffset(i, entries.GetCount());
+      s.AppendFormat(R"({}{"index":{},"offset":[{},{}]})", i > 0 ? "," : "", entries[i], plArgF(vOffset.x, 1), plArgF(vOffset.y, 1));
+    }
+    s.Append("]");
+  }
+
+  // the brush
+  s.AppendFormat(R"(},"brush":{"radius":{},"strength":{},"softness":{}}})", plArgF(settings.m_fRadius, 3), plArgF(settings.m_fStrength, 3), plArgF(settings.m_fFalloff, 3));
 }
 
 void plMcpTerrainTool::Sample(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)

@@ -654,18 +654,26 @@ plInt32 plTerrainEditContext::FindRingEntry(const plVec2& vViewPosition) const
 bool plTerrainEditContext::OpenRing()
 {
   // the view the brush was last drawn in, while the cursor is still over it
-  if (!IsEditing() || m_bStroke || m_Settings.m_Tab != plTerrainEditTab::Paint || m_pHoverView == nullptr || GetOwnerView() != m_pHoverView)
+  if (m_pHoverView == nullptr || GetOwnerView() != m_pHoverView)
+    return false;
+
+  return OpenRingAt(m_pHoverView, m_vMouse);
+}
+
+bool plTerrainEditContext::OpenRingAt(plEngineViewWidget* pView, const plVec2& vPosition)
+{
+  if (!IsEditing() || m_bStroke || m_Settings.m_Tab != plTerrainEditTab::Paint || pView == nullptr)
     return false;
 
   // centred on the brush, moved in so the whole ring is inside the view
-  const plVec2 vView = m_pHoverView->GetViewportSize();
+  const plVec2 vView = pView->GetViewportSize();
   const float fReach = s_fRingRadius + s_fRingEntrySize * 0.5f + 4.0f;
   const float fRight = plMath::Max(fReach, vView.x - fReach);
   const float fBottom = plMath::Max(fReach, vView.y - fReach);
 
   m_bRingOpen = true;
-  m_pRingView = m_pHoverView;
-  m_vRingCenter = plVec2(plMath::Clamp(m_vMouse.x, fReach, fRight), plMath::Clamp(m_vMouse.y, fReach, fBottom));
+  m_pRingView = pView;
+  m_vRingCenter = plVec2(plMath::Clamp(vPosition.x, fReach, fRight), plMath::Clamp(vPosition.y, fReach, fBottom));
   m_fRingRadius = m_Settings.m_fRadius;
   m_fRingStrength = m_Settings.m_fStrength;
   m_fRingFalloff = m_Settings.m_fFalloff;
