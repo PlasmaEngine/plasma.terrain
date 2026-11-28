@@ -149,6 +149,7 @@ void plTerrainEditSettings::Load()
   m_uiLayer = static_cast<plUInt8>(plMath::Clamp(IntSetting("TerrainEdit.Layer", 1), 0, 254));
   m_uiLockedLayers = static_cast<plUInt32>(IntSetting("TerrainEdit.LockedLayers", 0));
   m_bShowLayer = plEditorUi::LoadSetting("TerrainEdit.ShowLayer") == "1";
+  m_bLayerPanelCollapsed = plEditorUi::LoadSetting("TerrainEdit.LayerPanelCollapsed") == "1";
 }
 
 void plTerrainEditSettings::Save() const
@@ -164,6 +165,7 @@ void plTerrainEditSettings::Save() const
   SaveNumber("TerrainEdit.Layer", m_uiLayer);
   SaveNumber("TerrainEdit.LockedLayers", static_cast<plInt32>(m_uiLockedLayers));
   plEditorUi::SaveSetting("TerrainEdit.ShowLayer", m_bShowLayer ? "1" : "0");
+  plEditorUi::SaveSetting("TerrainEdit.LayerPanelCollapsed", m_bLayerPanelCollapsed ? "1" : "0");
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -597,6 +599,12 @@ void plTerrainEditContext::SetLayerLocked(plUInt8 uiLayer, bool bLocked)
     m_Settings.m_uiLockedLayers |= (1u << uiLayer);
   else
     m_Settings.m_uiLockedLayers &= ~(1u << uiLayer);
+  Notify();
+}
+
+void plTerrainEditContext::SetLayerPanelCollapsed(bool bCollapsed)
+{
+  m_Settings.m_bLayerPanelCollapsed = bCollapsed;
   Notify();
 }
 

@@ -16,6 +16,9 @@ struct plTerrainEditEvent;
 /// keeps its weight while other layers are painted. The base layer is the last row: what unpainted ground shows, never
 /// locked. A click on a row paints with that layer. Under the rows, the brush's Radius, Strength and Softness.
 ///
+/// » in the header collapses the panel to a 30 px tab at the view's edge that shows the active layer; « or a click on
+/// the tab brings it back. Which way it was left is remembered (plTerrainEditSettings::m_bLayerPanelCollapsed).
+///
 /// A card follows the cursor over the terrain with the layers under the brush, strongest first.
 ///
 /// One panel follows each view of the window while the mode is active; it shows in the Paint tab only.
@@ -44,6 +47,7 @@ private:
   void Detach();
   plString ComputeLayout() const;
   void Rebuild();
+  void BuildTab(const plVec2& vView);
   void RebuildCard();
   void PlaceCard();
 

@@ -52,6 +52,7 @@ struct PL_EDITORPLUGINTERRAIN_DLL plTerrainEditSettings
   plUInt8 m_uiLayer = 1;      ///< the layer Paint adds
   plUInt32 m_uiLockedLayers = 0; ///< bit N: Paint and Erase keep layer N's weight (layers 0 to 31)
   bool m_bShowLayer = false;  ///< the info line lists the picked layer's coverage
+  bool m_bLayerPanelCollapsed = false; ///< the Paint tab's layer panel is a slim tab at the view's edge
 
   static constexpr float s_fMinRadius = 0.5f;
   static constexpr float s_fMaxRadius = 512.0f;
@@ -138,6 +139,9 @@ public:
   /// Locked layers keep their weight while Paint and Erase add others (layers 0 to 31; the base layer cannot be locked).
   bool IsLayerLocked(plUInt8 uiLayer) const;
   void SetLayerLocked(plUInt8 uiLayer, bool bLocked);
+
+  /// Collapses the layer panel to a tab at the view's edge, or brings it back. Remembered between sessions.
+  void SetLayerPanelCollapsed(bool bCollapsed);
 
   /// The layers at the vertex under the brush, strongest first, with their share 0 to 1. Empty off the terrain and in
   /// a hole (out_bHole).

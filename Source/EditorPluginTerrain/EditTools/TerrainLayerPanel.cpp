@@ -14,6 +14,8 @@
 namespace
 {
   constexpr float s_fPanelWidth = 264.0f;
+  constexpr float s_fTabWidth = 30.0f;
+  constexpr float s_fTabThumbSize = 22.0f;
   constexpr float s_fHeaderHeight = 30.0f;
   constexpr float s_fRowsPadding = 6.0f;
   constexpr float s_fRowHeight = 52.0f;
@@ -182,7 +184,10 @@ namespace
 
 float plTerrainLayerPanel::GetWidth(const plTerrainEditContext& context)
 {
-  return context.IsEditing() && context.GetSettings().m_Tab == plTerrainEditTab::Paint ? s_fPanelWidth : 0.0f;
+  if (!context.IsEditing() || context.GetSettings().m_Tab != plTerrainEditTab::Paint)
+    return 0.0f;
+
+  return context.GetSettings().m_bLayerPanelCollapsed ? s_fTabWidth : s_fPanelWidth;
 }
 
 plTerrainLayerPanel::plTerrainLayerPanel(plEngineViewWidget* pView, plTerrainEditContext* pContext)
@@ -269,7 +274,15 @@ void plTerrainLayerPanel::Detach()
 void plTerrainLayerPanel::Activate(plStringView sElement)
 {
   plUInt8 uiLayer = 0;
-  if (ParseIndex(sElement, "Layers.Lock_", uiLayer))
+  if (sElement == "Layers.Collapse")
+  {
+    m_pContext->SetLayerPanelCollapsed(true);
+  }
+  else if (sElement == "Layers.Expand")
+  {
+    m_pContext->SetLayerPanelCollapsed(false);
+  }
+  else if (ParseIndex(sElement, "Layers.Lock_", uiLayer))
   {
     m_pContext->SetLayerLocked(uiLayer, !m_pContext->IsLayerLocked(uiLayer));
   }
@@ -367,7 +380,7 @@ plString plTerrainLayerPanel::ComputeLayout() const
   const plTerrainEditSettings& s = m_pContext->GetSettings();
 
   plStringBuilder sLayout;
-  sLayout.SetFormat("{}|{}|{}|{}|{}|{}|", m_pContext->IsEditing(), (int)s.m_Tab, (int)s.m_PaintOp, s.m_uiLayer, s.m_uiLockedLayers, m_pContext->GetBaseLayer());
+  sLayout.SetFormat("{}|{}|{}|{}|{}|{}|{}|", m_pContext->IsEditing(), (int)s.m_Tab, (int)s.m_PaintOp, s.m_uiLayer, s.m_uiLockedLayers, m_pContext->GetBaseLayer(), s.m_bLayerPanelCollapsed);
 
   if (m_pView != nullptr)
     sLayout.AppendFormat("{}|", plMath::RoundToInt(m_pView->GetViewportSize().y));
@@ -405,6 +418,12 @@ void plTerrainLayerPanel::Rebuild()
   const plTerrainEditSettings& s = m_pContext->GetSettings();
   const plUInt8 uiBase = m_pContext->GetBaseLayer();
 
+  if (s.m_bLayerPanelCollapsed)
+  {
+    BuildTab(vView);
+    return;
+  }
+
   plHybridArray<plUInt8, 32> layers;
   m_pContext->GetPanelLayers(layers);
 
@@ -425,8 +444,18 @@ void plTerrainLayerPanel::Rebuild()
 
     plStringBuilder sCount;
     sCount.SetFormat(layers.GetCount() + 1 == 1 ? "{} layer" : "{} layers", layers.GetCount() + 1);
-    plUiText* pCount = Label(pRoot, sCount, fWidth - 132.0f, 0.0f, 120.0f, s_fHeaderHeight, Dim(), FontSize - 2);
+    plUiText* pCount = Label(pRoot, sCount, fWidth - 40.0f - 120.0f, 0.0f, 120.0f, s_fHeaderHeight, Dim(), FontSize - 2);
     pCount->m_HAlign = plUiTextHAlign::Right;
+
+    // » collapses the panel to a tab at the view's edge
+    plUiButton* pCollapse = Button(pRoot, "\xC2\xBB", "Layers.Collapse");
+    Place(pCollapse, fWidth - 8.0f - 24.0f, (s_fHeaderHeight - 22.0f) * 0.5f, 24.0f, 22.0f);
+    pCollapse->m_hStyle = GetGhostStyle();
+    pCollapse->m_Color = plColorGammaUB(0, 0, 0, 0);
+    pCollapse->m_HoverColor = Raised();
+    pCollapse->m_PressedColor = Raised();
+    pCollapse->m_vCornerRadius = plVec4(4);
+    SetToolTip(board, "Layers.Collapse", "Collapse to a tab (remembered)");
 
     plUiPanel* pLine = Panel(pRoot);
     Place(pLine, 0.0f, s_fHeaderHeight - 1.0f, fWidth, 1.0f);
@@ -619,6 +648,58 @@ void plTerrainLayerPanel::Rebuild()
 
   const plRectFloat rect(vView.x - fWidth, 0.0f, fWidth, vView.y);
   const plRectFloat cover(0.0f, 0.0f, fWidth, vView.y);
+  m_pPanel->SetOverlayChild(*m_pContent, rect, plArrayPtr<const plRectFloat>(&cover, 1));
+}
+
+void plTerrainLayerPanel::BuildTab(const plVec2& vView)
+{
+  using namespace plEditorUi;
+
+  auto& board = m_pContent->GetSurface()->GetBlackboard();
+  const plTerrainEditSettings& s = m_pContext->GetSettings();
+  const bool bErase = s.m_PaintOp == plTerrainBrushOp::Erase;
+  const plTerrainLayerInfo active = m_pContext->GetLayerInfo(bErase ? m_pContext->GetBaseLayer() : s.m_uiLayer);
+
+  plUiPanel* pRoot = Panel();
+  pRoot->m_Color = Background();
+  pRoot->m_fBorderWidth = 1.0f;
+  pRoot->m_BorderColor = Line();
+
+  // the whole tab brings the panel back
+  plUiButton* pTab = Button(pRoot, {}, "Layers.Expand");
+  pTab->ClearChildren();
+  Place(pTab, 0.0f, 0.0f, s_fTabWidth, vView.y);
+  pTab->m_hStyle = GetGhostStyle();
+  pTab->m_Color = plColorGammaUB(0, 0, 0, 0);
+  pTab->m_HoverColor = Raised();
+  pTab->m_PressedColor = Raised();
+
+  plStringBuilder sTip;
+  sTip.SetFormat("{} {}. Show the layer panel (remembered)", bErase ? "Erasing to" : "Painting", active.m_sName);
+  SetToolTip(board, "Layers.Expand", sTip);
+
+  plUiText* pExpand = Label(pTab, "\xC2\xAB", 3.0f, 6.0f, 24.0f, 22.0f, Muted(), FontSize + 1);
+  pExpand->m_HAlign = plUiTextHAlign::Center;
+  pExpand->m_Overflow = plUiTextOverflow::Overflow;
+
+  // the active layer's texture, outlined in the accent
+  const float fThumbX = (s_fTabWidth - s_fTabThumbSize) * 0.5f;
+  plUiPanel* pFrame = Panel(pTab);
+  Place(pFrame, fThumbX - 1.0f, 35.0f, s_fTabThumbSize + 2.0f, s_fTabThumbSize + 2.0f);
+  pFrame->m_Color = Accent();
+  pFrame->m_vCornerRadius = plVec4(5);
+  BuildThumbnail(pFrame, active, 1.0f, 1.0f, s_fTabThumbSize, board, "Layers.TabThumb");
+
+  // "Layers", reading upwards
+  constexpr float fLabelWidth = 60.0f;
+  plUiText* pLabel = Label(pTab, "Layers", (s_fTabWidth - fLabelWidth) * 0.5f, 35.0f + s_fTabThumbSize + 14.0f + fLabelWidth * 0.5f - 8.0f, fLabelWidth, 16.0f, Muted(), FontSize - 2);
+  pLabel->m_HAlign = plUiTextHAlign::Center;
+  pLabel->m_vTransformRotation.z = -90.0f;
+
+  m_pContent->SetDocument(Finish(pRoot));
+
+  const plRectFloat rect(vView.x - s_fTabWidth, 0.0f, s_fTabWidth, vView.y);
+  const plRectFloat cover(0.0f, 0.0f, s_fTabWidth, vView.y);
   m_pPanel->SetOverlayChild(*m_pContent, rect, plArrayPtr<const plRectFloat>(&cover, 1));
 }
 
