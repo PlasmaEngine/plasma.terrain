@@ -263,12 +263,18 @@ plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTile
 
   const float fStrength = plMath::Clamp(stamp.m_fStrength, 0.0f, 1.0f);
 
+  // Paint and Erase fall off over at least two vertices, however hard the brush: a layer weight that jumps from full to
+  // nothing between neighbouring vertices renders as a stepped edge along the grid
+  float fSoftness = stamp.m_fSoftness;
+  if ((op == plTerrainBrushOp::Paint || op == plTerrainBrushOp::Erase) && stamp.m_fRadius > 0.0f)
+    fSoftness = plMath::Max(fSoftness, plMath::Min(1.0f, 2.0f * fGridSpacing / stamp.m_fRadius));
+
   for (plInt32 y = y0; y <= y1; ++y)
   {
     for (plInt32 x = x0; x <= x1; ++x)
     {
       const plVec2 vWorld = vTileOrigin + plVec2(static_cast<float>(x), static_cast<float>(y)) * fGridSpacing;
-      const float w = plTerrainBrushWeight((vWorld - stamp.m_vCenter).GetLength(), stamp.m_fRadius, stamp.m_fSoftness);
+      const float w = plTerrainBrushWeight((vWorld - stamp.m_vCenter).GetLength(), stamp.m_fRadius, fSoftness);
       if (w <= 0.0f)
         continue;
 
