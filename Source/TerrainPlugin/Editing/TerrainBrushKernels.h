@@ -84,3 +84,7 @@ PL_TERRAINPLUGIN_DLL plUInt64 plTerrainMakeHole(plUInt64 uiPacked);
 
 /// \brief Closes a hole made by plTerrainMakeHole(), restoring the layers it kept (or \a uiBaseLayer if there were none).
 PL_TERRAINPLUGIN_DLL plUInt64 plTerrainFillHole(plUInt64 uiPacked, plUInt8 uiBaseLayer);
+
+/// \brief Adds the weight of every layer of the tile's vertices to \a inout_coverage (256 entries, one per layer index;
+/// a vertex at full weight adds 1). Holes count under index 255. Tiles without layers add everything to \a uiDefaultLayer.
+PL_TERRAINPLUGIN_DLL void plTerrainAddLayerCoverage(const plTerrainTileData& tile, plUInt8 uiDefaultLayer, plArrayPtr<double> inout_coverage);

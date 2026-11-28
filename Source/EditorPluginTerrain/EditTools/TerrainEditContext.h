@@ -1,0 +1,241 @@
+#pragma once
+
+#include <EditorEngineProcessFramework/Gizmos/GizmoHandle.h>
+#include <EditorFramework/Gizmos/GizmoBase.h>
+#include <EditorPluginTerrain/EditTools/TerrainTileStore.h>
+#include <Foundation/Time/Time.h>
+#include <TerrainPlugin/Editing/TerrainTileSet.h>
+
+class plGameObjectDocument;
+class plDocumentObjectManager;
+class plSelectionManager;
+class plTerrainEditContext;
+struct plDocumentObjectStructureEvent;
+struct plDocumentObjectPropertyEvent;
+struct plSelectionManagerEvent;
+struct plCommandHistoryEvent;
+
+/// \brief Sent when what the Terrain strip shows changes: the brush, the targets or the info line.
+struct plTerrainEditEvent
+{
+  const plTerrainEditContext* m_pContext = nullptr;
+};
+
+/// \brief The tab of the Terrain mode.
+struct plTerrainEditTab
+{
+  enum Enum : plUInt8
+  {
+    Sculpt,
+    Paint,
+    Holes,
+  };
+};
+
+/// \brief The brush of the Terrain mode. Remembered between sessions.
+struct PL_EDITORPLUGINTERRAIN_DLL plTerrainEditSettings
+{
+  plTerrainEditTab::Enum m_Tab = plTerrainEditTab::Sculpt;
+  plTerrainBrushOp::Enum m_SculptOp = plTerrainBrushOp::Raise; ///< Raise, Lower, Smooth, Flatten or Noise
+  plTerrainBrushOp::Enum m_PaintOp = plTerrainBrushOp::Paint;  ///< Paint or Erase
+  plTerrainBrushOp::Enum m_HoleOp = plTerrainBrushOp::Hole;    ///< Hole or FillHole
+  float m_fRadius = 8.0f;     ///< metres
+  float m_fStrength = 0.5f;   ///< 0 to 1
+  float m_fFalloff = 0.5f;    ///< 0 hard to 1 soft
+  float m_fNoiseScale = 16.0f; ///< metres
+  plUInt8 m_uiLayer = 1;      ///< the layer Paint adds
+  bool m_bShowLayer = false;  ///< the info line lists the picked layer's coverage
+
+  static constexpr float s_fMinRadius = 0.5f;
+  static constexpr float s_fMaxRadius = 512.0f;
+
+  /// The operation of the active tab.
+  plTerrainBrushOp::Enum GetOp() const;
+
+  void Load();
+  void Save() const;
+};
+
+/// \brief The input of the Terrain mode: sculpts, paints and cuts holes in the heightfields in the views.
+///
+/// The targets are the selected heightfields (and those below selected objects), or every heightfield of the scene and
+/// its loaded layers when nothing is selected. In a partitioned scene that is every tile of the loaded cells; tiles of
+/// other layers are read (the brush and Smooth see them) but only edited while their layer is active.
+///
+/// The brush is a circle on the ground under the cursor:
+/// - LMB drag applies the brush of the active tab; Ctrl inverts it (Raise and Lower, Paint and Erase, Hole and Fill),
+///   Shift smooths while held. Ctrl+click with Flatten takes the height under the cursor as the target; otherwise the
+///   stroke flattens to the height where it started. Alt and the other buttons stay with the camera.
+/// - [ and ] change the radius, Shift+[ and Shift+] the strength; Ctrl+wheel the radius, Shift+wheel the strength.
+/// - 1 to 5 pick the brush of the tab, Q, W and E the tabs, Esc leaves.
+///
+/// While a stroke runs, each tile it touches is previewed in the engine process (plTerrainTilePreviewMsg) at most every
+/// 33 ms. The end of the stroke is one undo step over every tile (plTerrainTileEditCommand); nothing is written to disk
+/// until the document saves (plTerrainTileStore).
+class PL_EDITORPLUGINTERRAIN_DLL plTerrainEditContext : public plGizmo
+{
+  PL_ADD_DYNAMIC_REFLECTION(plTerrainEditContext, plGizmo);
+
+public:
+  plTerrainEditContext();
+  ~plTerrainEditContext();
+
+  void Begin(plGameObjectDocument* pDocument);
+  void End();
+  bool IsEditing() const { return m_pDocument != nullptr; }
+  plGameObjectDocument* GetDocument() const { return m_pDocument; }
+
+  const plTerrainEditSettings& GetSettings() const { return m_Settings; }
+  void SetTab(plTerrainEditTab::Enum tab);
+  void SetOp(plTerrainBrushOp::Enum op);
+  void SetRadius(float fRadius);
+  void SetStrength(float fStrength);
+  void SetFalloff(float fFalloff);
+  void SetLayer(plUInt8 uiLayer);
+  void SetNoiseScale(float fScale);
+
+  /// Flatten's target height (world Z) for the next strokes; cleared by ClearFlattenTarget(), then strokes flatten to
+  /// where they start.
+  void SetFlattenTarget(float fHeight);
+  void ClearFlattenTarget();
+  bool HasFlattenTarget() const { return m_bHasFlattenTarget; }
+  float GetFlattenTarget() const { return m_fFlattenTarget; }
+
+  plUInt32 GetTargetCount() const { return m_Targets.GetCount(); }
+  plUInt32 GetEditableCount() const;
+
+  /// The layers painted on the targets, strongest first (index, share of the vertices 0 to 1), at most \a uiMax.
+  void GetLayerCoverage(plDynamicArray<plUInt8>& out_layers, plDynamicArray<float>& out_shares, plUInt32 uiMax) const;
+
+  /// The info line of the strip: targets, what a click does, problems, the last stroke's cost.
+  const plString& GetInfoText() const { return m_sInfo; }
+
+  /// Re-reads the targets after edits made elsewhere. The strip polls it.
+  void Update();
+
+  /// Asked to leave the mode (Esc, the strip's Done chip).
+  plEvent<const plTerrainEditContext&> m_ExitRequested;
+
+  static plEvent<const plTerrainEditEvent&> s_Events;
+
+  /// For tests and automation: one stroke through world-space points (XY; Z is taken from the terrain), as a drag
+  /// along them would apply it, with the brush of the active tab. One undo step. Fails when no target is under the first
+  /// point.
+  plStatus PaintStroke(plArrayPtr<const plVec2> points);
+
+  /// The height of the targets at a world XY, as the brush sees it.
+  bool SampleHeight(plVec2 vPosition, float& out_fHeight) const;
+
+  /// How long the last stroke's dabs took on the CPU, and how many there were.
+  plTime GetLastStrokeTime() const { return m_LastStrokeTime; }
+  plUInt32 GetLastStrokeDabs() const { return m_uiLastStrokeDabs; }
+
+protected:
+  virtual plEditorInput DoMousePressEvent(const plEditorInputEvent& e) override;
+  virtual plEditorInput DoMouseReleaseEvent(const plEditorInputEvent& e) override;
+  virtual plEditorInput DoMouseMoveEvent(const plEditorInputEvent& e) override;
+  virtual plEditorInput DoWheelEvent(const plEditorInputEvent& e) override;
+  virtual plEditorInput DoKeyPressEvent(const plEditorInputEvent& e) override;
+  virtual void DoFocusLost(bool bCancel) override;
+
+  virtual void OnSetOwner(plEngineDocumentWindow* pOwnerWindow, plEngineViewWidget* pOwnerView) override;
+  virtual void OnVisibleChanged(bool bVisible) override;
+  virtual void OnTransformationChanged(const plTransform& transform) override;
+
+private:
+  struct Target
+  {
+    plUuid m_Component;
+    plUuid m_Object;
+    plUuid m_Cell;                       ///< the partition cell that owns it, in partition mode
+    plString m_sName;
+    plString m_sProblem;                 ///< why it is not edited; empty when it is
+    plSharedPtr<plTerrainTileStore::Tile> m_pTile;
+    plUInt32 m_uiSetIndex = plInvalidIndex;
+
+    // stroke
+    bool m_bTouched = false;
+    plTerrainTileData m_Before;          ///< the tile when the stroke first reached it
+    plTerrainDirtyRect m_StrokeRect;
+    plTerrainDirtyRect m_PreviewRect;    ///< changed since the last preview
+  };
+
+  struct Hit
+  {
+    bool m_bValid = false;
+    plVec3 m_vPosition = plVec3::MakeZero();
+    plVec3 m_vNormal = plVec3(0, 0, 1);
+  };
+
+  // targets
+  void Refresh();
+  void CollectComponents(const plDocumentObject* pObject, plDynamicArray<const plDocumentObject*>& inout_components) const;
+  void CollectAll(const plDocumentObjectManager* pManager, plDynamicArray<const plDocumentObject*>& inout_components) const;
+  void UpdateCoverage();
+
+  // brush
+  plTerrainBrushOp::Enum GetEffectiveOp(plUInt8 uiModifiers) const;
+  plTerrainBrushStamp MakeStamp(const plVec2& vCenter, plTerrainBrushOp::Enum op) const;
+  Hit Raycast(const plVec2& vView) const;
+
+  // strokes
+  void BeginStroke(const Hit& hit, plTerrainBrushOp::Enum op);
+  void ContinueStroke(const Hit& hit);
+  void EndStroke(bool bCancel);
+  void Dab(const plVec2& vCenter);
+  void SendPreviews(bool bForce);
+
+  // visuals
+  void UpdateBrushVisuals();
+  void UpdateInfoText();
+  void Broadcast();
+  void Notify();
+
+  // document events
+  void Subscribe();
+  void Unsubscribe();
+  void StructureEventHandler(const plDocumentObjectStructureEvent& e);
+  void PropertyEventHandler(const plDocumentObjectPropertyEvent& e);
+  void SelectionEventHandler(const plSelectionManagerEvent& e);
+
+  plGameObjectDocument* m_pDocument = nullptr;
+  const plDocumentObjectManager* m_pObjectManager = nullptr;
+  const plSelectionManager* m_pSelectionManager = nullptr;
+  plTerrainEditSettings m_Settings;
+  plDynamicArray<Target> m_Targets;
+  plTerrainTileSet m_TileSet;
+  plHybridArray<plUInt8, 8> m_CoverageLayers;
+  plHybridArray<float, 8> m_CoverageShares;
+  plUInt32 m_uiLoadedLayers = 0;
+  bool m_bDirty = false;
+  bool m_bOwnEdit = false;
+  plString m_sInfo;
+
+  bool m_bHasFlattenTarget = false;
+  float m_fFlattenTarget = 0.0f;
+
+  // stroke
+  bool m_bStroke = false;
+  plTerrainBrushOp::Enum m_StrokeOp = plTerrainBrushOp::Raise;
+  float m_fStrokeTarget = 0.0f;
+  plVec2 m_vLastDab = plVec2::MakeZero();
+  plTime m_LastPreview;
+  plTime m_StrokeTime;
+  plUInt32 m_uiStrokeDabs = 0;
+  plTime m_LastStrokeTime;
+  plUInt32 m_uiLastStrokeDabs = 0;
+  plDynamicArray<plTerrainDirtyRect> m_DabDirty;
+
+  // cursor
+  plVec2 m_vMouse = plVec2::MakeZero();
+  plUInt8 m_uiModifiers = 0;
+  Hit m_Hover;
+  plEngineGizmoHandle m_hBrush;
+  plEngineGizmoHandle m_hBrushInner;
+  plEngineGizmoHandle m_hBrushOff; ///< the parts of the ring over no terrain (an unloaded cell, a gap)
+  bool m_bBrushOffTerrain = false;
+
+  plEventSubscriptionID m_StructureSubscription = 0;
+  plEventSubscriptionID m_PropertySubscription = 0;
+  plEventSubscriptionID m_SelectionSubscription = 0;
+};

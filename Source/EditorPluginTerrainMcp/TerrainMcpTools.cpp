@@ -1,0 +1,303 @@
+#include <EditorPluginTerrainMcp/EditorPluginTerrainMcpPCH.h>
+
+#include <EditorFramework/Document/GameObjectDocument.h>
+#include <EditorPluginTerrain/Dialogs/TerrainDialogs.h>
+#include <EditorPluginTerrain/EditTools/TerrainEditTool.h>
+#include <plEditorPluginPlasmaMcp/McpTools/McpTool.h>
+
+/// \brief MCP tools for the terrain package: strokes with any brush, height samples, new terrain, heightmap import and
+/// export. They go through the Terrain mode and the dialogs' functions, so they are undoable like hand edits.
+class plMcpTerrainTool : public plMcpToolProvider
+{
+  PL_ADD_DYNAMIC_REFLECTION(plMcpTerrainTool, plMcpToolProvider);
+
+public:
+  virtual void GetSupportedTools(plDynamicArray<plMcpToolDesc>& out_tools) const override;
+  virtual void Execute(plStringView sToolName, const plVariantDictionary& arguments, plMcpToolResult& out_result) override;
+
+private:
+  void Stroke(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
+  void Sample(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
+  void NewTerrain(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
+  void Import(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
+  void Export(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
+};
+
+// clang-format off
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plMcpTerrainTool, 1, plRTTIDefaultAllocator<plMcpTerrainTool>)
+PL_END_DYNAMIC_REFLECTED_TYPE;
+// clang-format on
+
+namespace
+{
+  double GetNumber(const plVariantDictionary& args, plStringView sKey, double fFallback)
+  {
+    const plVariant* pValue = args.GetValue(sKey);
+    return (pValue && pValue->CanConvertTo<double>()) ? pValue->ConvertTo<double>() : fFallback;
+  }
+
+  plString GetString(const plVariantDictionary& args, plStringView sKey)
+  {
+    const plVariant* pValue = args.GetValue(sKey);
+    return (pValue && pValue->CanConvertTo<plString>()) ? pValue->ConvertTo<plString>() : plString();
+  }
+
+  struct OpName
+  {
+    const char* m_szName;
+    plTerrainBrushOp::Enum m_Op;
+  };
+
+  constexpr OpName s_Ops[] = {
+    {"raise", plTerrainBrushOp::Raise},
+    {"lower", plTerrainBrushOp::Lower},
+    {"smooth", plTerrainBrushOp::Smooth},
+    {"flatten", plTerrainBrushOp::Flatten},
+    {"noise", plTerrainBrushOp::Noise},
+    {"paint", plTerrainBrushOp::Paint},
+    {"erase", plTerrainBrushOp::Erase},
+    {"hole", plTerrainBrushOp::Hole},
+    {"fill", plTerrainBrushOp::FillHole},
+  };
+
+  /// The Terrain mode of the document, started if it is not on.
+  plTerrainEditContext* GetContext(plGameObjectDocument* pDocument, plMcpToolResult& out_result)
+  {
+    if (!plTerrainEditTool::Start(pDocument))
+    {
+      out_result.SetError("The Terrain mode could not be started in this document.");
+      return nullptr;
+    }
+
+    plTerrainEditContext* pContext = plTerrainEditTool::GetActiveContext(pDocument);
+    if (pContext == nullptr)
+      out_result.SetError("The Terrain mode is not active.");
+    else
+      pContext->Update();
+    return pContext;
+  }
+
+  void ReadGrid(const plVariantDictionary& args, plTerrainDialogs::NewTerrainDesc& inout_desc)
+  {
+    inout_desc.m_iFirstX = static_cast<plInt32>(GetNumber(args, "firstX", inout_desc.m_iFirstX));
+    inout_desc.m_iFirstY = static_cast<plInt32>(GetNumber(args, "firstY", inout_desc.m_iFirstY));
+    inout_desc.m_uiTilesX = static_cast<plUInt32>(GetNumber(args, "tilesX", inout_desc.m_uiTilesX));
+    inout_desc.m_uiTilesY = static_cast<plUInt32>(GetNumber(args, "tilesY", inout_desc.m_uiTilesY));
+    inout_desc.m_fTileSize = static_cast<float>(GetNumber(args, "tileSize", inout_desc.m_fTileSize));
+    inout_desc.m_uiCells = static_cast<plUInt32>(GetNumber(args, "cells", inout_desc.m_uiCells));
+    inout_desc.m_fHeight = static_cast<float>(GetNumber(args, "height", inout_desc.m_fHeight));
+  }
+} // namespace
+
+#define PL_TERRAIN_DOC R"("document":{"type":"string","description":"Guid or path of the open scene."})"
+#define PL_TERRAIN_GRID R"("firstX":{"type":"number"},"firstY":{"type":"number"},"tilesX":{"type":"number"},"tilesY":{"type":"number"},"tileSize":{"type":"number","description":"Metres, 16 to 256; ignored in a world partition, whose cells are the tiles"},"cells":{"type":"number","description":"Cells per tile: 32, 64, 128, 256 or 512"},"height":{"type":"number"})"
+
+void plMcpTerrainTool::GetSupportedTools(plDynamicArray<plMcpToolDesc>& out_tools) const
+{
+  {
+    plMcpToolDesc& d = out_tools.ExpandAndGetRef();
+    d.m_sName = "terrain_stroke";
+    d.m_sDescription = "One brush stroke of the Terrain mode through world XY points (heights come from the terrain), over every heightfield under it. "
+                       "op: raise, lower, smooth, flatten, noise, paint, erase, hole, fill. One undo step; written to the tiles' DDS files when the scene saves. "
+                       "Starts the Terrain mode in the document. Returns the tiles, the dabs and the CPU time.";
+    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,"points":{"type":"array","items":{"type":"array","items":{"type":"number"}},"description":"[[x, y], ...] world metres"},"op":{"type":"string"},"radius":{"type":"number"},"strength":{"type":"number"},"falloff":{"type":"number"},"layer":{"type":"number","description":"paint: the layer slot 0 to 31"},"targetHeight":{"type":"number","description":"flatten: world Z; else where the stroke starts"},"noiseScale":{"type":"number"}},"required":["document","points","op"]})";
+  }
+  {
+    plMcpToolDesc& d = out_tools.ExpandAndGetRef();
+    d.m_sName = "terrain_sample";
+    d.m_sDescription = "The terrain height (world Z) at world XY points, as the Terrain mode's brush sees it (including unsaved edits); null over holes or off the tiles.";
+    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,"points":{"type":"array","items":{"type":"array","items":{"type":"number"}}}},"required":["document","points"]})";
+  }
+  {
+    plMcpToolDesc& d = out_tools.ExpandAndGetRef();
+    d.m_sName = "terrain_new";
+    d.m_sDescription = "Adds a grid of flat heightfield tiles: in a world partition one per cell, in its cell; else root objects of the active layer. One undo step.";
+    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC "," PL_TERRAIN_GRID R"(},"required":["document"]})";
+  }
+  {
+    plMcpToolDesc& d = out_tools.ExpandAndGetRef();
+    d.m_sName = "terrain_import";
+    d.m_sDescription = "Imports a heightmap (16-bit PNG, TIFF, DDS, EXR or RAW r16) as tiles: resampled to tiles x cells + 1 samples, split with shared edges, "
+                       "existing tiles at the grid positions updated in place, new ones created with their own DDS image data assets. One undo step.";
+    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,"file":{"type":"string","description":"Absolute path"},"rawWidth":{"type":"number"},"minHeight":{"type":"number"},"maxHeight":{"type":"number"},"updateExisting":{"type":"boolean"},)" PL_TERRAIN_GRID R"(},"required":["document","file"]})";
+  }
+  {
+    plMcpToolDesc& d = out_tools.ExpandAndGetRef();
+    d.m_sName = "terrain_export";
+    d.m_sDescription = "Stitches the heightfields on the grid of the first one into one heightmap: .r16 (16 bit over the heights' range, reported) or .dds (32-bit float metres).";
+    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,"file":{"type":"string","description":"Absolute path"}},"required":["document","file"]})";
+  }
+}
+
+void plMcpTerrainTool::Execute(plStringView sToolName, const plVariantDictionary& arguments, plMcpToolResult& out_result)
+{
+  plGameObjectDocument* pDocument = plDynamicCast<plGameObjectDocument*>(FindOpenDocument(GetString(arguments, "document")));
+  if (pDocument == nullptr)
+  {
+    out_result.SetError("'document' must name an open scene (guid or path).");
+    return;
+  }
+
+  if (sToolName == "terrain_stroke")
+    Stroke(pDocument, arguments, out_result);
+  else if (sToolName == "terrain_sample")
+    Sample(pDocument, arguments, out_result);
+  else if (sToolName == "terrain_new")
+    NewTerrain(pDocument, arguments, out_result);
+  else if (sToolName == "terrain_import")
+    Import(pDocument, arguments, out_result);
+  else if (sToolName == "terrain_export")
+    Export(pDocument, arguments, out_result);
+  else
+    out_result.SetError("Unknown terrain tool.");
+}
+
+void plMcpTerrainTool::Stroke(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)
+{
+  const plVariant* pPoints = args.GetValue("points");
+  if (pPoints == nullptr || !pPoints->IsA<plVariantArray>())
+  {
+    out_result.SetError("'points' must be an array of [x, y].");
+    return;
+  }
+
+  plHybridArray<plVec2, 64> points;
+  for (const plVariant& point : pPoints->Get<plVariantArray>())
+  {
+    if (!point.IsA<plVariantArray>() || point.Get<plVariantArray>().GetCount() < 2)
+    {
+      out_result.SetError("Every point must be [x, y].");
+      return;
+    }
+    const plVariantArray& xy = point.Get<plVariantArray>();
+    points.PushBack(plVec2(xy[0].ConvertTo<float>(), xy[1].ConvertTo<float>()));
+  }
+
+  const plString sOp = GetString(args, "op");
+  const OpName* pOp = nullptr;
+  for (const OpName& op : s_Ops)
+  {
+    if (sOp.IsEqual_NoCase(op.m_szName))
+      pOp = &op;
+  }
+  if (pOp == nullptr)
+  {
+    out_result.SetError("'op' must be raise, lower, smooth, flatten, noise, paint, erase, hole or fill.");
+    return;
+  }
+
+  plTerrainEditContext* pContext = GetContext(pDocument, out_result);
+  if (pContext == nullptr)
+    return;
+
+  pContext->SetOp(pOp->m_Op);
+  if (const plVariant* p = args.GetValue("radius"))
+    pContext->SetRadius(p->ConvertTo<float>());
+  if (const plVariant* p = args.GetValue("strength"))
+    pContext->SetStrength(p->ConvertTo<float>());
+  if (const plVariant* p = args.GetValue("falloff"))
+    pContext->SetFalloff(p->ConvertTo<float>());
+  if (const plVariant* p = args.GetValue("layer"))
+    pContext->SetLayer(static_cast<plUInt8>(p->ConvertTo<plUInt32>()));
+  if (const plVariant* p = args.GetValue("noiseScale"))
+    pContext->SetNoiseScale(p->ConvertTo<float>());
+  if (const plVariant* p = args.GetValue("targetHeight"))
+    pContext->SetFlattenTarget(p->ConvertTo<float>());
+  else if (pOp->m_Op == plTerrainBrushOp::Flatten)
+    pContext->ClearFlattenTarget();
+
+  const plStatus status = pContext->PaintStroke(points);
+  if (status.Failed())
+  {
+    out_result.SetError(status.m_sMessage);
+    return;
+  }
+
+  out_result.m_sText.SetFormat(R"({"op":"{}","tiles":{},"dabs":{},"msPerDab":{},"info":")", pOp->m_szName, pContext->GetEditableCount(), pContext->GetLastStrokeDabs(),
+    pContext->GetLastStrokeDabs() > 0 ? pContext->GetLastStrokeTime().GetMilliseconds() / pContext->GetLastStrokeDabs() : 0.0);
+
+  // the info line as a JSON string
+  for (auto it = pContext->GetInfoText().GetIteratorFront(); it.IsValid(); ++it)
+  {
+    const plUInt32 c = it.GetCharacter();
+    if (c == '"' || c == '\\')
+      out_result.m_sText.Append('\\');
+    out_result.m_sText.Append(c);
+  }
+  out_result.m_sText.Append("\"}");
+}
+
+void plMcpTerrainTool::Sample(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)
+{
+  const plVariant* pPoints = args.GetValue("points");
+  if (pPoints == nullptr || !pPoints->IsA<plVariantArray>())
+  {
+    out_result.SetError("'points' must be an array of [x, y].");
+    return;
+  }
+
+  plTerrainEditContext* pContext = GetContext(pDocument, out_result);
+  if (pContext == nullptr)
+    return;
+
+  out_result.m_sText = "[";
+  bool bFirst = true;
+  for (const plVariant& point : pPoints->Get<plVariantArray>())
+  {
+    if (!bFirst)
+      out_result.m_sText.Append(",");
+    bFirst = false;
+
+    float fHeight = 0.0f;
+    if (point.IsA<plVariantArray>() && point.Get<plVariantArray>().GetCount() >= 2 && pContext->SampleHeight(plVec2(point.Get<plVariantArray>()[0].ConvertTo<float>(), point.Get<plVariantArray>()[1].ConvertTo<float>()), fHeight))
+      out_result.m_sText.AppendFormat("{}", fHeight);
+    else
+      out_result.m_sText.Append("null");
+  }
+  out_result.m_sText.Append("]");
+}
+
+void plMcpTerrainTool::NewTerrain(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)
+{
+  plTerrainDialogs::NewTerrainDesc desc;
+  ReadGrid(args, desc);
+
+  plString sReport;
+  const plStatus status = plTerrainDialogs::CreateNewTerrain(pDocument, desc, sReport);
+  if (status.Failed())
+    out_result.SetError(status.m_sMessage);
+  else
+    out_result.m_sText = sReport;
+}
+
+void plMcpTerrainTool::Import(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)
+{
+  plTerrainDialogs::ImportDesc desc;
+  desc.m_sFile = GetString(args, "file");
+  desc.m_uiRawWidth = static_cast<plUInt32>(GetNumber(args, "rawWidth", 0));
+  desc.m_fMinHeight = static_cast<float>(GetNumber(args, "minHeight", desc.m_fMinHeight));
+  desc.m_fMaxHeight = static_cast<float>(GetNumber(args, "maxHeight", desc.m_fMaxHeight));
+  if (const plVariant* p = args.GetValue("updateExisting"))
+    desc.m_bUpdateExisting = p->ConvertTo<bool>();
+  ReadGrid(args, desc.m_Grid);
+
+  plString sReport;
+  const plStatus status = plTerrainDialogs::Import(pDocument, desc, sReport);
+  if (status.Failed())
+    out_result.SetError(status.m_sMessage);
+  else
+    out_result.m_sText = sReport;
+}
+
+void plMcpTerrainTool::Export(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)
+{
+  plTerrainDialogs::ExportDesc desc;
+  desc.m_sFile = GetString(args, "file");
+
+  plString sReport;
+  const plStatus status = plTerrainDialogs::Export(pDocument, desc, sReport);
+  if (status.Failed())
+    out_result.SetError(status.m_sMessage);
+  else
+    out_result.m_sText = sReport;
+}

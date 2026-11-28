@@ -1,0 +1,1281 @@
+#include <EditorPluginTerrain/EditorPluginTerrainPCH.h>
+
+#include <EditorFramework/Document/GameObjectDocument.h>
+#include <EditorFramework/DocumentWindow/EngineDocumentWindow.h>
+#include <EditorFramework/DocumentWindow/EngineViewWidget.h>
+#include <EditorPluginScene/Scene/Scene2Document.h>
+#include <EditorPluginScene/WorldStreaming/PartitionEditing.h>
+#include <EditorPluginTerrain/Commands/TerrainTileEditCommand.h>
+#include <EditorPluginTerrain/EditTools/TerrainEditContext.h>
+#include <EditorUi/Widgets.h>
+#include <Foundation/IO/MemoryStream.h>
+#include <Foundation/Math/ColorScheme.h>
+#include <Foundation/Time/Stopwatch.h>
+#include <Foundation/Utilities/ConversionUtils.h>
+#include <TerrainPlugin/Components/TerrainHeightfieldComponent.h>
+#include <ToolsFoundation/CommandHistory/CommandHistory.h>
+#include <ToolsFoundation/Object/ObjectAccessorBase.h>
+#include <ToolsFoundation/Selection/SelectionManager.h>
+
+PL_BEGIN_DYNAMIC_REFLECTED_TYPE(plTerrainEditContext, 1, plRTTINoAllocator)
+PL_END_DYNAMIC_REFLECTED_TYPE;
+
+plEvent<const plTerrainEditEvent&> plTerrainEditContext::s_Events;
+
+namespace
+{
+  constexpr plUInt32 s_uiCircleSamples = 64;
+  constexpr float s_fDabSpacing = 0.2f;   ///< of the radius, between the dabs of a stroke
+  constexpr float s_fAmountPerDab = 0.05f; ///< of the radius: how far Raise, Lower and Noise move a dab at full strength
+  constexpr plInt64 s_iPreviewIntervalMs = 33;
+
+  float FloatSetting(plStringView sKey, float fDefault, float fMin, float fMax)
+  {
+    const plString sValue = plEditorUi::LoadSetting(sKey);
+    double fValue = 0.0;
+    if (sValue.IsEmpty() || plConversionUtils::StringToFloat(sValue, fValue).Failed())
+      return fDefault;
+    return plMath::Clamp(static_cast<float>(fValue), fMin, fMax);
+  }
+
+  plInt32 IntSetting(plStringView sKey, plInt32 iDefault)
+  {
+    const plString sValue = plEditorUi::LoadSetting(sKey);
+    plInt32 iValue = 0;
+    if (sValue.IsEmpty() || plConversionUtils::StringToInt(sValue, iValue).Failed())
+      return iDefault;
+    return iValue;
+  }
+
+  void SaveNumber(plStringView sKey, double fValue)
+  {
+    plStringBuilder s;
+    s.SetFormat("{}", fValue);
+    plEditorUi::SaveSetting(sKey, s);
+  }
+
+  const char* GetOpVerb(plTerrainBrushOp::Enum op)
+  {
+    switch (op)
+    {
+      case plTerrainBrushOp::Raise:
+        return "raise";
+      case plTerrainBrushOp::Lower:
+        return "lower";
+      case plTerrainBrushOp::Smooth:
+        return "smooth";
+      case plTerrainBrushOp::Flatten:
+        return "flatten";
+      case plTerrainBrushOp::Noise:
+        return "add noise";
+      case plTerrainBrushOp::Paint:
+        return "paint";
+      case plTerrainBrushOp::Erase:
+        return "erase";
+      case plTerrainBrushOp::Hole:
+        return "cut holes";
+      case plTerrainBrushOp::FillHole:
+        return "fill holes";
+    }
+    return "edit";
+  }
+
+  const char* GetUndoText(plTerrainBrushOp::Enum op)
+  {
+    switch (op)
+    {
+      case plTerrainBrushOp::Paint:
+      case plTerrainBrushOp::Erase:
+        return "Paint Terrain";
+      case plTerrainBrushOp::Hole:
+      case plTerrainBrushOp::FillHole:
+        return "Terrain Holes";
+      default:
+        return "Sculpt Terrain";
+    }
+  }
+
+  bool IsLayerOp(plTerrainBrushOp::Enum op)
+  {
+    return op == plTerrainBrushOp::Paint || op == plTerrainBrushOp::Erase || op == plTerrainBrushOp::Hole || op == plTerrainBrushOp::FillHole;
+  }
+
+  /// The object's global transform from its and its parents' local transform properties, so objects of any layer of
+  /// the scene can be placed, whichever layer is active.
+  plTransform ComputeGlobalTransform(const plDocumentObject* pObject)
+  {
+    plTransform t = plGameObjectDocument::QueryLocalTransform(pObject);
+    for (const plDocumentObject* pParent = pObject->GetParent(); pParent != nullptr && pParent->GetType() == plGetStaticRTTI<plGameObject>(); pParent = pParent->GetParent())
+      t = plGameObjectDocument::QueryLocalTransform(pParent) * t;
+    return t;
+  }
+
+  plScene2Document* GetScene2(plGameObjectDocument* pDocument)
+  {
+    return plDynamicCast<plScene2Document*>(pDocument);
+  }
+} // namespace
+
+//////////////////////////////////////////////////////////////////////////
+// settings
+
+plTerrainBrushOp::Enum plTerrainEditSettings::GetOp() const
+{
+  switch (m_Tab)
+  {
+    case plTerrainEditTab::Paint:
+      return m_PaintOp;
+    case plTerrainEditTab::Holes:
+      return m_HoleOp;
+    default:
+      return m_SculptOp;
+  }
+}
+
+void plTerrainEditSettings::Load()
+{
+  m_Tab = static_cast<plTerrainEditTab::Enum>(plMath::Clamp(IntSetting("TerrainEdit.Tab", 0), 0, 2));
+
+  const plInt32 iSculpt = IntSetting("TerrainEdit.SculptOp", plTerrainBrushOp::Raise);
+  m_SculptOp = (iSculpt >= plTerrainBrushOp::Raise && iSculpt <= plTerrainBrushOp::Noise) ? static_cast<plTerrainBrushOp::Enum>(iSculpt) : plTerrainBrushOp::Raise;
+  m_PaintOp = IntSetting("TerrainEdit.PaintOp", plTerrainBrushOp::Paint) == plTerrainBrushOp::Erase ? plTerrainBrushOp::Erase : plTerrainBrushOp::Paint;
+  m_HoleOp = IntSetting("TerrainEdit.HoleOp", plTerrainBrushOp::Hole) == plTerrainBrushOp::FillHole ? plTerrainBrushOp::FillHole : plTerrainBrushOp::Hole;
+
+  m_fRadius = FloatSetting("TerrainEdit.Radius", 8.0f, s_fMinRadius, s_fMaxRadius);
+  m_fStrength = FloatSetting("TerrainEdit.Strength", 0.5f, 0.0f, 1.0f);
+  m_fFalloff = FloatSetting("TerrainEdit.Falloff", 0.5f, 0.0f, 1.0f);
+  m_fNoiseScale = FloatSetting("TerrainEdit.NoiseScale", 16.0f, 1.0f, 1024.0f);
+  m_uiLayer = static_cast<plUInt8>(plMath::Clamp(IntSetting("TerrainEdit.Layer", 1), 0, 254));
+  m_bShowLayer = plEditorUi::LoadSetting("TerrainEdit.ShowLayer") == "1";
+}
+
+void plTerrainEditSettings::Save() const
+{
+  SaveNumber("TerrainEdit.Tab", m_Tab);
+  SaveNumber("TerrainEdit.SculptOp", m_SculptOp);
+  SaveNumber("TerrainEdit.PaintOp", m_PaintOp);
+  SaveNumber("TerrainEdit.HoleOp", m_HoleOp);
+  SaveNumber("TerrainEdit.Radius", m_fRadius);
+  SaveNumber("TerrainEdit.Strength", m_fStrength);
+  SaveNumber("TerrainEdit.Falloff", m_fFalloff);
+  SaveNumber("TerrainEdit.NoiseScale", m_fNoiseScale);
+  SaveNumber("TerrainEdit.Layer", m_uiLayer);
+  plEditorUi::SaveSetting("TerrainEdit.ShowLayer", m_bShowLayer ? "1" : "0");
+}
+
+//////////////////////////////////////////////////////////////////////////
+// session
+
+plTerrainEditContext::plTerrainEditContext()
+{
+  const plBitflags<plGizmoFlags> lineFlags = plGizmoFlags::OnTop | plGizmoFlags::ShowInOrtho;
+  m_hBrush.ConfigureHandle(this, plEngineGizmoHandleType::CustomLines, plColor::White, lineFlags);
+  m_hBrushInner.ConfigureHandle(this, plEngineGizmoHandleType::CustomLines, plColor::White, lineFlags);
+  m_hBrushOff.ConfigureHandle(this, plEngineGizmoHandleType::CustomLines, plColorScheme::LightUI(plColorScheme::Red), lineFlags);
+
+  m_Settings.Load();
+
+  SetVisible(false);
+  SetTransformation(plTransform::MakeIdentity());
+}
+
+plTerrainEditContext::~plTerrainEditContext()
+{
+  End();
+  Unsubscribe();
+}
+
+void plTerrainEditContext::Begin(plGameObjectDocument* pDocument)
+{
+  End();
+
+  if (pDocument == nullptr)
+    return;
+
+  m_pDocument = pDocument;
+  m_Hover = Hit();
+
+  Subscribe();
+  SetVisible(true);
+  Refresh();
+
+  // edits that were not saved when the engine process last restarted
+  plTerrainTileStore::GetSingleton()->SendAllPreviews(m_pDocument);
+  Broadcast();
+}
+
+void plTerrainEditContext::End()
+{
+  if (!IsEditing())
+    return;
+
+  if (m_bStroke)
+    EndStroke(true);
+
+  Unsubscribe();
+
+  m_Targets.Clear();
+  m_TileSet.Clear();
+  m_pDocument = nullptr;
+  m_Hover = Hit();
+
+  SetVisible(false);
+  UpdateBrushVisuals();
+  Broadcast();
+}
+
+void plTerrainEditContext::Update()
+{
+  if (!IsEditing())
+    return;
+
+  // cells streaming in and out change the targets
+  if (plScene2Document* pScene = GetScene2(m_pDocument))
+  {
+    plHybridArray<plSceneDocument*, 32> layers;
+    pScene->GetLoadedLayers(layers);
+    if (layers.GetCount() != m_uiLoadedLayers)
+      m_bDirty = true;
+  }
+
+  if (m_bDirty && !m_bStroke)
+    Refresh();
+}
+
+void plTerrainEditContext::Broadcast()
+{
+  plTerrainEditEvent e;
+  e.m_pContext = this;
+  s_Events.Broadcast(e);
+}
+
+void plTerrainEditContext::Notify()
+{
+  m_Settings.Save();
+  UpdateBrushVisuals();
+  UpdateInfoText();
+  Broadcast();
+}
+
+void plTerrainEditContext::SetTab(plTerrainEditTab::Enum tab)
+{
+  m_Settings.m_Tab = tab;
+  Notify();
+}
+
+void plTerrainEditContext::SetOp(plTerrainBrushOp::Enum op)
+{
+  switch (op)
+  {
+    case plTerrainBrushOp::Paint:
+    case plTerrainBrushOp::Erase:
+      m_Settings.m_PaintOp = op;
+      m_Settings.m_Tab = plTerrainEditTab::Paint;
+      break;
+    case plTerrainBrushOp::Hole:
+    case plTerrainBrushOp::FillHole:
+      m_Settings.m_HoleOp = op;
+      m_Settings.m_Tab = plTerrainEditTab::Holes;
+      break;
+    default:
+      m_Settings.m_SculptOp = op;
+      m_Settings.m_Tab = plTerrainEditTab::Sculpt;
+      break;
+  }
+  Notify();
+}
+
+void plTerrainEditContext::SetRadius(float fRadius)
+{
+  m_Settings.m_fRadius = plMath::Clamp(fRadius, plTerrainEditSettings::s_fMinRadius, plTerrainEditSettings::s_fMaxRadius);
+  Notify();
+}
+
+void plTerrainEditContext::SetStrength(float fStrength)
+{
+  m_Settings.m_fStrength = plMath::Clamp(fStrength, 0.0f, 1.0f);
+  Notify();
+}
+
+void plTerrainEditContext::SetFalloff(float fFalloff)
+{
+  m_Settings.m_fFalloff = plMath::Clamp(fFalloff, 0.0f, 1.0f);
+  Notify();
+}
+
+void plTerrainEditContext::SetLayer(plUInt8 uiLayer)
+{
+  m_Settings.m_uiLayer = plMath::Min<plUInt8>(uiLayer, 254);
+  Notify();
+}
+
+void plTerrainEditContext::SetNoiseScale(float fScale)
+{
+  m_Settings.m_fNoiseScale = plMath::Clamp(fScale, 1.0f, 1024.0f);
+  Notify();
+}
+
+void plTerrainEditContext::SetFlattenTarget(float fHeight)
+{
+  m_bHasFlattenTarget = true;
+  m_fFlattenTarget = fHeight;
+  Notify();
+}
+
+void plTerrainEditContext::ClearFlattenTarget()
+{
+  m_bHasFlattenTarget = false;
+  Notify();
+}
+
+plUInt32 plTerrainEditContext::GetEditableCount() const
+{
+  plUInt32 uiCount = 0;
+  for (const Target& target : m_Targets)
+    uiCount += target.m_sProblem.IsEmpty() ? 1 : 0;
+  return uiCount;
+}
+
+bool plTerrainEditContext::SampleHeight(plVec2 vPosition, float& out_fHeight) const
+{
+  return m_TileSet.SampleHeight(vPosition, out_fHeight);
+}
+
+//////////////////////////////////////////////////////////////////////////
+// targets
+
+void plTerrainEditContext::CollectComponents(const plDocumentObject* pObject, plDynamicArray<const plDocumentObject*>& inout_components) const
+{
+  for (const plDocumentObject* pChild : pObject->GetChildren())
+  {
+    if (pChild->GetParentProperty() == "Components")
+    {
+      if (pChild->GetType() == plGetStaticRTTI<plTerrainHeightfieldComponent>() && !inout_components.Contains(pChild))
+        inout_components.PushBack(pChild);
+    }
+    else if (pChild->GetParentProperty() == "Children")
+    {
+      CollectComponents(pChild, inout_components);
+    }
+  }
+}
+
+void plTerrainEditContext::CollectAll(const plDocumentObjectManager* pManager, plDynamicArray<const plDocumentObject*>& inout_components) const
+{
+  if (pManager != nullptr)
+    CollectComponents(pManager->GetRootObject(), inout_components);
+}
+
+void plTerrainEditContext::Refresh()
+{
+  m_bDirty = false;
+
+  if (!IsEditing())
+    return;
+
+  plScene2Document* pScene2 = GetScene2(m_pDocument);
+  plPartitionEditing* pPartition = (pScene2 != nullptr && pScene2->IsPartitionMode()) ? pScene2->GetPartitionEditing() : nullptr;
+
+  // every document whose objects are in the views: the scene and its loaded layers
+  plHybridArray<const plDocumentObjectManager*, 32> managers;
+  managers.PushBack(m_pDocument->GetObjectManager());
+  if (pScene2 != nullptr)
+  {
+    if (!managers.Contains(pScene2->GetSceneObjectManager()))
+      managers.PushBack(pScene2->GetSceneObjectManager());
+
+    plHybridArray<plSceneDocument*, 32> layers;
+    pScene2->GetLoadedLayers(layers);
+    m_uiLoadedLayers = layers.GetCount();
+    for (plSceneDocument* pLayer : layers)
+    {
+      if (!managers.Contains(pLayer->GetObjectManager()))
+        managers.PushBack(pLayer->GetObjectManager());
+    }
+  }
+
+  plHybridArray<const plDocumentObject*, 64> components;
+  for (const plDocumentObject* pSelected : m_pSelectionManager->GetSelection())
+  {
+    // a selected component stands for its object
+    const plDocumentObject* pGameObject = pSelected->GetType()->IsDerivedFrom<plComponent>() ? pSelected->GetParent() : pSelected;
+    if (pGameObject != nullptr)
+      CollectComponents(pGameObject, components);
+  }
+
+  // nothing selected: every heightfield in view
+  if (components.IsEmpty())
+  {
+    for (const plDocumentObjectManager* pManager : managers)
+      CollectAll(pManager, components);
+  }
+
+  plTerrainTileStore* pStore = plTerrainTileStore::GetSingleton();
+
+  plDynamicArray<Target> targets;
+  targets.Reserve(components.GetCount());
+  m_TileSet.Clear();
+
+  for (const plDocumentObject* pComponent : components)
+  {
+    const plDocumentObject* pObject = pComponent->GetParent();
+    Target& target = targets.ExpandAndGetRef();
+    target.m_Component = pComponent->GetGuid();
+    target.m_Object = pObject->GetGuid();
+    target.m_sName = pObject->GetTypeAccessor().GetValue("Name").ConvertTo<plString>();
+
+    // which document owns it, and whether this mode can edit it there
+    const plDocument* pOwner = nullptr;
+    for (const plDocumentObjectManager* pManager : managers)
+    {
+      if (pManager->GetObject(target.m_Component) == pComponent)
+      {
+        pOwner = pManager->GetDocument();
+        break;
+      }
+    }
+
+    const bool bActive = m_pDocument->GetObjectManager()->GetObject(target.m_Component) == pComponent;
+    if (pPartition != nullptr)
+      target.m_Cell = pPartition->FindCellOfObject(pObject);
+
+    if (!bActive && !target.m_Cell.IsValid())
+      target.m_sProblem = "it is in another layer; make that layer active to edit it";
+
+    const plTransform transform = ComputeGlobalTransform(pObject);
+    const plVec3 vScale = transform.m_vScale;
+    const bool bUpright = transform.m_qRotation.IsEqualRotation(plQuat::MakeIdentity(), 0.001f);
+    const bool bUniform = plMath::IsEqual(vScale.x, vScale.y, 0.001f) && vScale.x > 0.0f;
+
+    if (!bUpright || !bUniform)
+    {
+      target.m_sProblem = "it is rotated or scaled unevenly; the tools edit axis-aligned tiles";
+      continue;
+    }
+
+    plString sProblem;
+    target.m_pTile = pStore->GetTile(m_pDocument, pOwner != nullptr ? pOwner : m_pDocument, pComponent, sProblem);
+    if (target.m_pTile == nullptr)
+    {
+      target.m_sProblem = sProblem;
+      continue;
+    }
+
+    const float fSize = pComponent->GetTypeAccessor().GetValue("Size").ConvertTo<float>();
+
+    plTerrainTileSet::Tile tile;
+    tile.m_pData = &target.m_pTile->m_Data;
+    tile.m_vOrigin = transform.m_vPosition;
+    tile.m_fGridSpacing = vScale.x * fSize / static_cast<float>(target.m_pTile->m_Data.GetCellsPerSide());
+    tile.m_bEditable = target.m_sProblem.IsEmpty();
+    target.m_uiSetIndex = m_TileSet.AddTile(tile);
+  }
+
+  m_Targets = std::move(targets);
+  m_Hover = Hit();
+
+  UpdateCoverage();
+  UpdateBrushVisuals();
+  UpdateInfoText();
+  Broadcast();
+}
+
+void plTerrainEditContext::UpdateCoverage()
+{
+  plDynamicArray<double> coverage;
+  coverage.SetCount(256, 0.0);
+
+  double fTotal = 0.0;
+  for (const Target& target : m_Targets)
+  {
+    if (target.m_pTile == nullptr)
+      continue;
+    plTerrainAddLayerCoverage(target.m_pTile->m_Data, target.m_pTile->m_uiBaseLayer, coverage);
+    fTotal += target.m_pTile->m_Data.GetHeights().GetCount();
+  }
+
+  m_CoverageLayers.Clear();
+  m_CoverageShares.Clear();
+
+  if (fTotal <= 0.0)
+    return;
+
+  for (plUInt32 i = 0; i < 255; ++i)
+  {
+    if (coverage[i] <= 0.0)
+      continue;
+
+    m_CoverageLayers.PushBack(static_cast<plUInt8>(i));
+    m_CoverageShares.PushBack(static_cast<float>(coverage[i] / fTotal));
+  }
+
+  // strongest first
+  for (plUInt32 i = 1; i < m_CoverageLayers.GetCount(); ++i)
+  {
+    for (plUInt32 j = i; j > 0 && m_CoverageShares[j] > m_CoverageShares[j - 1]; --j)
+    {
+      plMath::Swap(m_CoverageShares[j], m_CoverageShares[j - 1]);
+      plMath::Swap(m_CoverageLayers[j], m_CoverageLayers[j - 1]);
+    }
+  }
+}
+
+void plTerrainEditContext::GetLayerCoverage(plDynamicArray<plUInt8>& out_layers, plDynamicArray<float>& out_shares, plUInt32 uiMax) const
+{
+  out_layers.Clear();
+  out_shares.Clear();
+  for (plUInt32 i = 0; i < plMath::Min(uiMax, m_CoverageLayers.GetCount()); ++i)
+  {
+    out_layers.PushBack(m_CoverageLayers[i]);
+    out_shares.PushBack(m_CoverageShares[i]);
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////
+// brush
+
+plTerrainBrushOp::Enum plTerrainEditContext::GetEffectiveOp(plUInt8 uiModifiers) const
+{
+  const plTerrainBrushOp::Enum op = m_Settings.GetOp();
+
+  if ((uiModifiers & plEditorInputEvent::Shift) && m_Settings.m_Tab == plTerrainEditTab::Sculpt)
+    return plTerrainBrushOp::Smooth;
+
+  if (uiModifiers & plEditorInputEvent::Control)
+  {
+    switch (op)
+    {
+      case plTerrainBrushOp::Raise:
+        return plTerrainBrushOp::Lower;
+      case plTerrainBrushOp::Lower:
+        return plTerrainBrushOp::Raise;
+      case plTerrainBrushOp::Paint:
+        return plTerrainBrushOp::Erase;
+      case plTerrainBrushOp::Erase:
+        return plTerrainBrushOp::Paint;
+      case plTerrainBrushOp::Hole:
+        return plTerrainBrushOp::FillHole;
+      case plTerrainBrushOp::FillHole:
+        return plTerrainBrushOp::Hole;
+      default:
+        break;
+    }
+  }
+
+  return op;
+}
+
+plTerrainBrushStamp plTerrainEditContext::MakeStamp(const plVec2& vCenter, plTerrainBrushOp::Enum op) const
+{
+  plTerrainBrushStamp stamp;
+  stamp.m_Op = op;
+  stamp.m_vCenter = vCenter;
+  stamp.m_fRadius = m_Settings.m_fRadius;
+  stamp.m_fSoftness = m_Settings.m_fFalloff;
+  stamp.m_fStrength = m_Settings.m_fStrength;
+  stamp.m_fAmount = m_Settings.m_fRadius * s_fAmountPerDab;
+  stamp.m_fTargetHeight = m_fStrokeTarget;
+  stamp.m_fNoiseScale = m_Settings.m_fNoiseScale;
+  stamp.m_uiLayer = m_Settings.m_uiLayer;
+  return stamp;
+}
+
+plTerrainEditContext::Hit plTerrainEditContext::Raycast(const plVec2& vView) const
+{
+  Hit hit;
+  plEngineViewWidget* pView = GetOwnerView();
+  if (pView == nullptr)
+    return hit;
+
+  plVec3 vStart, vDir;
+  if (pView->GetPickingRay(static_cast<plUInt16>(plMath::Max(vView.x, 0.0f)), static_cast<plUInt16>(plMath::Max(vView.y, 0.0f)), vStart, vDir).Failed())
+    return hit;
+
+  // against the tiles in memory, so the cursor follows the ground mid-stroke
+  hit.m_bValid = m_TileSet.Raycast(vStart, vDir, 100000.0f, hit.m_vPosition, hit.m_vNormal);
+  return hit;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// strokes
+
+void plTerrainEditContext::BeginStroke(const Hit& hit, plTerrainBrushOp::Enum op)
+{
+  m_bStroke = true;
+  m_StrokeOp = op;
+  m_StrokeTime = plTime::MakeZero();
+  m_uiStrokeDabs = 0;
+
+  // flatten to the picked height, or to where the stroke starts
+  m_fStrokeTarget = m_bHasFlattenTarget ? m_fFlattenTarget : hit.m_vPosition.z;
+
+  for (Target& target : m_Targets)
+  {
+    target.m_bTouched = false;
+    target.m_StrokeRect = plTerrainDirtyRect();
+    target.m_PreviewRect = plTerrainDirtyRect();
+  }
+
+  m_vLastDab = hit.m_vPosition.GetAsVec2();
+  m_LastPreview = plTime::MakeZero();
+  Dab(m_vLastDab);
+  SendPreviews(true);
+}
+
+void plTerrainEditContext::ContinueStroke(const Hit& hit)
+{
+  if (!m_bStroke || !hit.m_bValid)
+    return;
+
+  // dabs along the way, so a fast stroke stays continuous
+  const float fSpacing = plMath::Max(m_Settings.m_fRadius * s_fDabSpacing, 0.05f);
+  const plVec2 vTarget = hit.m_vPosition.GetAsVec2();
+  const plVec2 vDelta = vTarget - m_vLastDab;
+  const float fLength = vDelta.GetLength();
+
+  const plUInt32 uiSteps = static_cast<plUInt32>(fLength / fSpacing);
+  for (plUInt32 i = 1; i <= uiSteps; ++i)
+    Dab(m_vLastDab + vDelta * (i * fSpacing / fLength));
+
+  if (uiSteps > 0)
+    m_vLastDab += vDelta * (uiSteps * fSpacing / fLength);
+
+  // smoothing and flattening keep working on the spot under the cursor
+  if ((m_StrokeOp == plTerrainBrushOp::Smooth || m_StrokeOp == plTerrainBrushOp::Flatten) && uiSteps == 0)
+    Dab(vTarget);
+
+  SendPreviews(false);
+}
+
+void plTerrainEditContext::Dab(const plVec2& vCenter)
+{
+  plStopwatch timer;
+
+  // the first dab that reaches a tile keeps a copy for the undo step; layer brushes give it layers first
+  plHybridArray<plUInt32, 16> reached;
+  m_TileSet.FindTiles(vCenter, m_Settings.m_fRadius, reached);
+  for (Target& target : m_Targets)
+  {
+    if (target.m_bTouched || target.m_uiSetIndex == plInvalidIndex || !target.m_sProblem.IsEmpty() || !reached.Contains(target.m_uiSetIndex))
+      continue;
+
+    target.m_bTouched = true;
+    target.m_Before = target.m_pTile->m_Data;
+
+    if (IsLayerOp(m_StrokeOp) && !target.m_pTile->m_Data.HasLayers())
+    {
+      target.m_pTile->m_Data.EnsureLayers(target.m_pTile->m_uiBaseLayer);
+      target.m_pTile->m_bPreviewed = false; // the engine needs the new layers of the whole tile
+    }
+  }
+
+  plTerrainBrushStamp stamp = MakeStamp(vCenter, m_StrokeOp);
+
+  // Erase and Fill bring back the tile's own base layer
+  for (Target& target : m_Targets)
+  {
+    if (target.m_uiSetIndex == plInvalidIndex || !reached.Contains(target.m_uiSetIndex))
+      continue;
+    stamp.m_uiBaseLayer = target.m_pTile->m_uiBaseLayer;
+    break;
+  }
+
+  if (m_TileSet.ApplyStamp(stamp, m_DabDirty))
+  {
+    for (Target& target : m_Targets)
+    {
+      if (target.m_uiSetIndex == plInvalidIndex)
+        continue;
+
+      const plTerrainDirtyRect& rect = m_DabDirty[target.m_uiSetIndex];
+      if (rect.IsEmpty())
+        continue;
+
+      target.m_StrokeRect.Add(rect);
+      target.m_PreviewRect.Add(rect);
+      target.m_pTile->m_bDirty = true;
+    }
+  }
+
+  m_StrokeTime += timer.GetRunningTotal();
+  ++m_uiStrokeDabs;
+}
+
+void plTerrainEditContext::SendPreviews(bool bForce)
+{
+  const plTime now = plTime::Now();
+  if (!bForce && (now - m_LastPreview).GetMilliseconds() < s_iPreviewIntervalMs)
+    return;
+
+  m_LastPreview = now;
+
+  for (Target& target : m_Targets)
+  {
+    if (target.m_pTile == nullptr || (target.m_PreviewRect.IsEmpty() && target.m_pTile->m_bPreviewed))
+      continue;
+
+    plTerrainTileStore::GetSingleton()->SendPreview(*target.m_pTile, target.m_PreviewRect);
+    target.m_PreviewRect = plTerrainDirtyRect();
+  }
+}
+
+void plTerrainEditContext::EndStroke(bool bCancel)
+{
+  if (!m_bStroke)
+    return;
+
+  m_bStroke = false;
+  m_LastStrokeTime = m_StrokeTime;
+  m_uiLastStrokeDabs = m_uiStrokeDabs;
+
+  if (bCancel)
+  {
+    // the tiles and the engine go back to how they were before the stroke
+    for (Target& target : m_Targets)
+    {
+      if (!target.m_bTouched)
+        continue;
+
+      target.m_pTile->m_Data = target.m_Before;
+      target.m_pTile->m_bPreviewed = false;
+      target.m_PreviewRect = plTerrainDirtyRect();
+      target.m_bTouched = false;
+      plTerrainTileStore::GetSingleton()->SendPreview(*target.m_pTile, plTerrainDirtyRect());
+    }
+
+    UpdateInfoText();
+    Broadcast();
+    return;
+  }
+
+  SendPreviews(true);
+
+  plScene2Document* pScene2 = GetScene2(m_pDocument);
+  plPartitionEditing* pPartition = (pScene2 != nullptr && pScene2->IsPartitionMode()) ? pScene2->GetPartitionEditing() : nullptr;
+
+  plObjectAccessorBase* pAccessor = m_pDocument->GetObjectAccessor();
+
+  m_bOwnEdit = true;
+  pAccessor->StartTransaction(GetUndoText(m_StrokeOp));
+
+  bool bAny = false;
+  for (Target& target : m_Targets)
+  {
+    if (!target.m_bTouched)
+      continue;
+
+    target.m_bTouched = false;
+    if (target.m_StrokeRect.IsEmpty())
+      continue;
+
+    plTerrainTileStore::Tile& tile = *target.m_pTile;
+
+    // a tile that reads other files moves to its own ones, in this undo step
+    if (const plDocumentObject* pComponent = (pPartition != nullptr ? pPartition->FindObject(target.m_Component) : m_pDocument->GetObjectManager()->GetObject(target.m_Component)))
+    {
+      const plStatus adopted = plTerrainTileStore::GetSingleton()->Adopt(tile, pAccessor, pComponent);
+      if (adopted.Failed())
+        plLog::Error("Terrain tile '{}' keeps its files: {}", target.m_sName, adopted.m_sMessage);
+    }
+
+    plTerrainTileEditCommand cmd;
+    cmd.m_Component = target.m_Component;
+    {
+      plTerrainTileRegion before;
+      before.Capture(target.m_Before, target.m_StrokeRect, tile.m_uiBaseLayer);
+      plMemoryStreamContainerWrapperStorage<plDataBuffer> storage(&cmd.m_Before);
+      plMemoryStreamWriter writer(&storage);
+      before.Write(writer);
+    }
+    {
+      plTerrainTileRegion after;
+      after.Capture(tile.m_Data, target.m_StrokeRect, tile.m_uiBaseLayer);
+      plMemoryStreamContainerWrapperStorage<plDataBuffer> storage(&cmd.m_After);
+      plMemoryStreamWriter writer(&storage);
+      after.Write(writer);
+    }
+    target.m_Before = plTerrainTileData();
+
+    // in a partitioned scene each tile's part goes to its cell's history; the parts are one linked undo step
+    const plStatus added = (pPartition != nullptr && target.m_Cell.IsValid()) ? pPartition->AddCommandToCell(target.m_Cell, cmd) : m_pDocument->GetCommandHistory()->AddCommand(cmd);
+    if (added.Failed())
+      plLog::Error("Terrain edit of '{}' could not be stored: {}", target.m_sName, added.m_sMessage);
+    else
+      bAny = true;
+  }
+
+  if (bAny)
+    pAccessor->FinishTransaction();
+  else
+    pAccessor->CancelTransaction();
+  m_bOwnEdit = false;
+
+  if (IsLayerOp(m_StrokeOp))
+    UpdateCoverage();
+
+  UpdateInfoText();
+  Broadcast();
+}
+
+plStatus plTerrainEditContext::PaintStroke(plArrayPtr<const plVec2> points)
+{
+  if (!IsEditing() || points.IsEmpty() || m_bStroke)
+    return plStatus("The Terrain mode is not active, or a stroke is running.");
+
+  if (m_bDirty)
+    Refresh();
+
+  Hit hit;
+  hit.m_bValid = m_TileSet.SampleHeight(points[0], hit.m_vPosition.z);
+  if (!hit.m_bValid)
+    return plStatus("No heightfield is under the first point of the stroke.");
+
+  hit.m_vPosition.x = points[0].x;
+  hit.m_vPosition.y = points[0].y;
+  BeginStroke(hit, m_Settings.GetOp());
+
+  for (plUInt32 i = 1; i < points.GetCount(); ++i)
+  {
+    hit.m_vPosition.x = points[i].x;
+    hit.m_vPosition.y = points[i].y;
+    ContinueStroke(hit);
+  }
+
+  EndStroke(false);
+  return plStatus(PL_SUCCESS);
+}
+
+//////////////////////////////////////////////////////////////////////////
+// input
+
+plEditorInput plTerrainEditContext::DoMousePressEvent(const plEditorInputEvent& e)
+{
+  if (!IsEditing() || e.m_uiButton != plEditorInputEvent::LeftButton || e.HasModifier(plEditorInputEvent::Alt))
+    return plEditorInput::MayBeHandledByOthers;
+
+  if (m_bDirty)
+    Refresh();
+
+  m_vMouse = e.m_vPosition;
+  m_uiModifiers = e.m_uiModifiers;
+  const Hit hit = Raycast(m_vMouse);
+
+  // a click beside the terrain selects as usual
+  if (!hit.m_bValid)
+    return plEditorInput::MayBeHandledByOthers;
+
+  // Ctrl+click with Flatten picks the height to flatten to
+  if (m_Settings.m_Tab == plTerrainEditTab::Sculpt && m_Settings.m_SculptOp == plTerrainBrushOp::Flatten && e.HasModifier(plEditorInputEvent::Control))
+  {
+    SetFlattenTarget(hit.m_vPosition.z);
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
+  m_Hover = hit;
+  BeginStroke(hit, GetEffectiveOp(e.m_uiModifiers));
+  UpdateBrushVisuals();
+
+  MakeActiveInputContext();
+  return plEditorInput::WasExclusivelyHandled;
+}
+
+plEditorInput plTerrainEditContext::DoMouseReleaseEvent(const plEditorInputEvent& e)
+{
+  if (!m_bStroke || e.m_uiButton != plEditorInputEvent::LeftButton)
+    return IsActiveInputContext() ? plEditorInput::WasExclusivelyHandled : plEditorInput::MayBeHandledByOthers;
+
+  EndStroke(false);
+  SetActiveInputContext(nullptr);
+  return plEditorInput::WasExclusivelyHandled;
+}
+
+plEditorInput plTerrainEditContext::DoMouseMoveEvent(const plEditorInputEvent& e)
+{
+  if (!IsEditing())
+    return plEditorInput::MayBeHandledByOthers;
+
+  if (m_bDirty && !m_bStroke)
+    Refresh();
+
+  m_vMouse = e.m_vPosition;
+  m_uiModifiers = e.m_uiModifiers;
+  m_Hover = Raycast(m_vMouse);
+
+  if (m_bStroke)
+  {
+    ContinueStroke(m_Hover);
+    UpdateBrushVisuals();
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
+  UpdateBrushVisuals();
+  return plEditorInput::MayBeHandledByOthers;
+}
+
+plEditorInput plTerrainEditContext::DoWheelEvent(const plEditorInputEvent& e)
+{
+  if (!IsEditing() || e.m_fWheel == 0.0f)
+    return plEditorInput::MayBeHandledByOthers;
+
+  const float fSteps = e.m_fWheel > 0.0f ? 1.0f : -1.0f;
+
+  if (e.HasModifier(plEditorInputEvent::Control))
+  {
+    SetRadius(m_Settings.m_fRadius * plMath::Pow(1.1f, fSteps));
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
+  if (e.HasModifier(plEditorInputEvent::Shift))
+  {
+    SetStrength(m_Settings.m_fStrength + 0.05f * fSteps);
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
+  return plEditorInput::MayBeHandledByOthers;
+}
+
+plEditorInput plTerrainEditContext::DoKeyPressEvent(const plEditorInputEvent& e)
+{
+  if (!IsEditing())
+    return plEditorInput::MayBeHandledByOthers;
+
+  if (e.m_Key == plEditorPlatformKey::Escape)
+  {
+    if (m_bStroke)
+      EndStroke(true);
+    else
+      m_ExitRequested.Broadcast(*this);
+
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
+  // the brush follows the modifiers while it hovers
+  if (e.m_Key == plEditorPlatformKey::Shift || e.m_Key == plEditorPlatformKey::Control)
+  {
+    m_uiModifiers = e.m_uiModifiers | (e.m_Key == plEditorPlatformKey::Shift ? plEditorInputEvent::Shift : plEditorInputEvent::Control);
+    UpdateBrushVisuals();
+    return plEditorInput::MayBeHandledByOthers;
+  }
+
+  if (m_bStroke)
+    return plEditorInput::WasExclusivelyHandled;
+
+  if (e.HasModifier(plEditorInputEvent::Control) || e.HasModifier(plEditorInputEvent::Alt))
+    return plEditorInput::MayBeHandledByOthers;
+
+  const bool bShift = e.HasModifier(plEditorInputEvent::Shift);
+  const plUInt32 uiLetter = e.GetLetter();
+
+  switch (uiLetter)
+  {
+    case '[':
+      if (bShift)
+        SetStrength(m_Settings.m_fStrength - 0.1f);
+      else
+        SetRadius(m_Settings.m_fRadius / 1.25f);
+      return plEditorInput::WasExclusivelyHandled;
+
+    case ']':
+      if (bShift)
+        SetStrength(m_Settings.m_fStrength + 0.1f);
+      else
+        SetRadius(m_Settings.m_fRadius * 1.25f);
+      return plEditorInput::WasExclusivelyHandled;
+
+    case 'Q':
+      SetTab(plTerrainEditTab::Sculpt);
+      return plEditorInput::WasExclusivelyHandled;
+
+    case 'W':
+      SetTab(plTerrainEditTab::Paint);
+      return plEditorInput::WasExclusivelyHandled;
+
+    case 'E':
+      SetTab(plTerrainEditTab::Holes);
+      return plEditorInput::WasExclusivelyHandled;
+
+    default:
+      break;
+  }
+
+  // 1 to 5: the brushes of the tab
+  if (uiLetter >= '1' && uiLetter <= '5')
+  {
+    const plUInt32 uiIndex = uiLetter - '1';
+    static const plTerrainBrushOp::Enum s_Sculpt[] = {plTerrainBrushOp::Raise, plTerrainBrushOp::Lower, plTerrainBrushOp::Smooth, plTerrainBrushOp::Flatten, plTerrainBrushOp::Noise};
+    static const plTerrainBrushOp::Enum s_Paint[] = {plTerrainBrushOp::Paint, plTerrainBrushOp::Erase};
+    static const plTerrainBrushOp::Enum s_Holes[] = {plTerrainBrushOp::Hole, plTerrainBrushOp::FillHole};
+
+    if (m_Settings.m_Tab == plTerrainEditTab::Sculpt)
+      SetOp(s_Sculpt[uiIndex]);
+    else if (m_Settings.m_Tab == plTerrainEditTab::Paint && uiIndex < 2)
+      SetOp(s_Paint[uiIndex]);
+    else if (m_Settings.m_Tab == plTerrainEditTab::Holes && uiIndex < 2)
+      SetOp(s_Holes[uiIndex]);
+    else
+      return plEditorInput::MayBeHandledByOthers;
+
+    return plEditorInput::WasExclusivelyHandled;
+  }
+
+  return plEditorInput::MayBeHandledByOthers;
+}
+
+void plTerrainEditContext::DoFocusLost(bool bCancel)
+{
+  if (m_bStroke)
+    EndStroke(bCancel);
+}
+
+//////////////////////////////////////////////////////////////////////////
+// visuals
+
+void plTerrainEditContext::OnSetOwner(plEngineDocumentWindow* pOwnerWindow, plEngineViewWidget* pOwnerView)
+{
+  PL_IGNORE_UNUSED(pOwnerView);
+
+  auto* pDocument = pOwnerWindow->GetDocument();
+  pDocument->AddSyncObject(&m_hBrush);
+  pDocument->AddSyncObject(&m_hBrushInner);
+  pDocument->AddSyncObject(&m_hBrushOff);
+}
+
+void plTerrainEditContext::OnVisibleChanged(bool bVisible)
+{
+  PL_IGNORE_UNUSED(bVisible);
+  UpdateBrushVisuals();
+}
+
+void plTerrainEditContext::OnTransformationChanged(const plTransform& transform)
+{
+  // the brush is placed in world space
+  PL_IGNORE_UNUSED(transform);
+}
+
+void plTerrainEditContext::UpdateBrushVisuals()
+{
+  plHybridArray<plVec3, s_uiCircleSamples * 2 + 2> outer;
+  plHybridArray<plVec3, s_uiCircleSamples * 2> inner;
+  plHybridArray<plVec3, s_uiCircleSamples * 2> off;
+
+  const bool bWasOff = m_bBrushOffTerrain;
+  m_bBrushOffTerrain = false;
+
+  const bool bShow = IsVisible() && IsEditing() && m_Hover.m_bValid && GetOwnerWindow() != nullptr;
+  if (bShow)
+  {
+    const plVec2 vCenter = m_Hover.m_vPosition.GetAsVec2();
+    const float fLift = m_Settings.m_fRadius * 0.01f + 0.05f;
+
+    // the ring lies on the ground; where there is no ground under it, it is drawn red at the cursor's height
+    auto circle = [&](float fRadius, plDynamicArray<plVec3>& out_lines, plDynamicArray<plVec3>* pOffLines)
+    {
+      plVec3 vPrev;
+      bool bPrevOn = false;
+      for (plUInt32 k = 0; k <= s_uiCircleSamples; ++k)
+      {
+        const plAngle a = plAngle::MakeFromRadian(plMath::Pi<float>() * 2.0f * k / s_uiCircleSamples);
+        const plVec2 v = vCenter + plVec2(plMath::Cos(a), plMath::Sin(a)) * fRadius;
+        float fHeight = m_Hover.m_vPosition.z;
+        const bool bOn = m_TileSet.SampleHeight(v, fHeight);
+        const plVec3 p(v.x, v.y, fHeight + fLift);
+
+        if (k > 0)
+        {
+          plDynamicArray<plVec3>& lines = (bOn && bPrevOn) || pOffLines == nullptr ? out_lines : *pOffLines;
+          lines.PushBack(vPrev);
+          lines.PushBack(p);
+          if (!(bOn && bPrevOn) && pOffLines != nullptr)
+            m_bBrushOffTerrain = true;
+        }
+
+        vPrev = p;
+        bPrevOn = bOn;
+      }
+    };
+
+    circle(m_Settings.m_fRadius, outer, &off);
+    outer.PushBack(m_Hover.m_vPosition + plVec3(0, 0, fLift));
+    outer.PushBack(m_Hover.m_vPosition + m_Hover.m_vNormal * (m_Settings.m_fRadius * 0.5f));
+
+    const float fInner = m_Settings.m_fRadius * (1.0f - m_Settings.m_fFalloff);
+    if (fInner > m_Settings.m_fRadius * 0.02f && fInner < m_Settings.m_fRadius * 0.98f)
+      circle(fInner, inner, nullptr);
+  }
+
+  // the brush shows what a click does
+  const plTerrainBrushOp::Enum op = m_bStroke ? m_StrokeOp : GetEffectiveOp(m_uiModifiers);
+  plColor color = plColor::White;
+  switch (op)
+  {
+    case plTerrainBrushOp::Raise:
+    case plTerrainBrushOp::Paint:
+      color = plColorScheme::LightUI(plColorScheme::Green);
+      break;
+    case plTerrainBrushOp::Lower:
+    case plTerrainBrushOp::Erase:
+      color = plColorScheme::LightUI(plColorScheme::Orange);
+      break;
+    case plTerrainBrushOp::Smooth:
+      color = plColorScheme::LightUI(plColorScheme::Cyan);
+      break;
+    case plTerrainBrushOp::Flatten:
+      color = plColorScheme::LightUI(plColorScheme::Yellow);
+      break;
+    case plTerrainBrushOp::Hole:
+    case plTerrainBrushOp::FillHole:
+      color = plColorScheme::LightUI(plColorScheme::Violet);
+      break;
+    default:
+      break;
+  }
+
+  m_hBrush.SetColor(color);
+  m_hBrushInner.SetColor(color * 0.6f);
+
+  m_hBrush.SetLines(outer);
+  m_hBrush.SetTransformation(plTransform::MakeIdentity());
+  m_hBrush.SetVisible(!outer.IsEmpty());
+
+  m_hBrushInner.SetLines(inner);
+  m_hBrushInner.SetTransformation(plTransform::MakeIdentity());
+  m_hBrushInner.SetVisible(!inner.IsEmpty());
+
+  m_hBrushOff.SetLines(off);
+  m_hBrushOff.SetTransformation(plTransform::MakeIdentity());
+  m_hBrushOff.SetVisible(!off.IsEmpty());
+
+  if (bWasOff != m_bBrushOffTerrain)
+  {
+    UpdateInfoText();
+    Broadcast();
+  }
+}
+
+void plTerrainEditContext::UpdateInfoText()
+{
+  if (!IsEditing())
+  {
+    m_sInfo.Clear();
+    return;
+  }
+
+  plStringBuilder sInfo;
+
+  const Target* pProblem = nullptr;
+  for (const Target& target : m_Targets)
+  {
+    if (!target.m_sProblem.IsEmpty())
+    {
+      pProblem = &target;
+      break;
+    }
+  }
+
+  const plUInt32 uiEditable = GetEditableCount();
+  if (m_Targets.IsEmpty())
+  {
+    sInfo = "No heightfields: add a Terrain Heightfield, or select one";
+  }
+  else
+  {
+    sInfo.SetFormat("{} {}", uiEditable, uiEditable == 1 ? "tile" : "tiles");
+
+    const plUInt32 uiUnsaved = plTerrainTileStore::GetSingleton()->GetUnsavedCount(m_pDocument);
+    if (uiUnsaved > 0)
+      sInfo.AppendFormat(" ({} unsaved)", uiUnsaved);
+
+    const plTerrainBrushOp::Enum op = m_Settings.GetOp();
+    sInfo.AppendFormat(" \xC2\xB7 drag to {}", GetOpVerb(op));
+
+    if (m_Settings.m_Tab == plTerrainEditTab::Sculpt)
+    {
+      if (op == plTerrainBrushOp::Flatten)
+      {
+        if (m_bHasFlattenTarget)
+          sInfo.AppendFormat(" to {} m \xC2\xB7 Ctrl+click picks another height", plArgF(m_fFlattenTarget, 2));
+        else
+          sInfo.Append(" to where the stroke starts \xC2\xB7 Ctrl+click picks a height");
+      }
+      else if (op == plTerrainBrushOp::Raise || op == plTerrainBrushOp::Lower)
+        sInfo.Append(" \xC2\xB7 Ctrl inverts \xC2\xB7 Shift smooths");
+    }
+    else if (m_Settings.m_Tab == plTerrainEditTab::Paint)
+    {
+      sInfo.AppendFormat(" layer {} \xC2\xB7 Ctrl erases", m_Settings.m_uiLayer);
+      for (plUInt32 i = 0; i < m_CoverageLayers.GetCount(); ++i)
+      {
+        if (m_CoverageLayers[i] == m_Settings.m_uiLayer)
+          sInfo.AppendFormat(" \xC2\xB7 covers {} %", plArgF(m_CoverageShares[i] * 100.0f, 1));
+      }
+    }
+    else
+    {
+      sInfo.Append(" \xC2\xB7 Ctrl fills");
+    }
+
+    if (m_bBrushOffTerrain)
+      sInfo.Append(" \xC2\xB7 red: no loaded terrain under that part of the brush, it is skipped");
+
+    if (m_uiLastStrokeDabs > 0)
+      sInfo.AppendFormat(" \xC2\xB7 last stroke {} dabs, {} ms per dab", m_uiLastStrokeDabs, plArgF(m_LastStrokeTime.GetMilliseconds() / m_uiLastStrokeDabs, 2));
+
+    if (pProblem != nullptr)
+      sInfo.AppendFormat(" \xC2\xB7 '{}' is not edited: {}", pProblem->m_sName.IsEmpty() ? plString("heightfield") : pProblem->m_sName, pProblem->m_sProblem);
+  }
+
+  m_sInfo = sInfo;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// document events
+
+void plTerrainEditContext::Subscribe()
+{
+  Unsubscribe();
+
+  m_pObjectManager = m_pDocument->GetObjectManager();
+  m_pSelectionManager = m_pDocument->GetSelectionManager();
+
+  m_StructureSubscription = m_pObjectManager->m_StructureEvents.AddEventHandler(plMakeDelegate(&plTerrainEditContext::StructureEventHandler, this));
+  m_PropertySubscription = m_pObjectManager->m_PropertyEvents.AddEventHandler(plMakeDelegate(&plTerrainEditContext::PropertyEventHandler, this));
+  m_SelectionSubscription = m_pSelectionManager->m_Events.AddEventHandler(plMakeDelegate(&plTerrainEditContext::SelectionEventHandler, this));
+}
+
+void plTerrainEditContext::Unsubscribe()
+{
+  if (m_pObjectManager != nullptr)
+  {
+    m_pObjectManager->m_StructureEvents.RemoveEventHandler(m_StructureSubscription);
+    m_pObjectManager->m_PropertyEvents.RemoveEventHandler(m_PropertySubscription);
+  }
+
+  if (m_pSelectionManager != nullptr)
+    m_pSelectionManager->m_Events.RemoveEventHandler(m_SelectionSubscription);
+
+  m_pObjectManager = nullptr;
+  m_pSelectionManager = nullptr;
+  m_StructureSubscription = 0;
+  m_PropertySubscription = 0;
+  m_SelectionSubscription = 0;
+}
+
+void plTerrainEditContext::StructureEventHandler(const plDocumentObjectStructureEvent& e)
+{
+  PL_IGNORE_UNUSED(e);
+  if (!m_bOwnEdit)
+    m_bDirty = true;
+}
+
+void plTerrainEditContext::PropertyEventHandler(const plDocumentObjectPropertyEvent& e)
+{
+  PL_IGNORE_UNUSED(e);
+  if (!m_bOwnEdit)
+    m_bDirty = true;
+}
+
+void plTerrainEditContext::SelectionEventHandler(const plSelectionManagerEvent& e)
+{
+  PL_IGNORE_UNUSED(e);
+  m_bDirty = true;
+}

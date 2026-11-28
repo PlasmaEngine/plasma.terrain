@@ -356,3 +356,28 @@ plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTile
 
   return dirty;
 }
+
+void plTerrainAddLayerCoverage(const plTerrainTileData& tile, plUInt8 uiDefaultLayer, plArrayPtr<double> inout_coverage)
+{
+  PL_ASSERT_DEV(inout_coverage.GetCount() >= 256, "Layer coverage needs one entry per layer index");
+
+  if (!tile.HasLayers())
+  {
+    inout_coverage[uiDefaultLayer] += static_cast<double>(tile.GetHeights().GetCount());
+    return;
+  }
+
+  for (plUInt64 uiPacked : tile.GetLayers())
+  {
+    if (plTerrainTileData::IsHole(uiPacked))
+    {
+      inout_coverage[plTerrainTileData::s_uiHoleLayer] += 1.0;
+      continue;
+    }
+
+    plUInt8 indices[3], weights[3];
+    plTerrainTileData::UnpackLayers(uiPacked, indices, weights);
+    for (plUInt32 i = 0; i < 3; ++i)
+      inout_coverage[indices[i]] += weights[i] / 255.0;
+  }
+}
