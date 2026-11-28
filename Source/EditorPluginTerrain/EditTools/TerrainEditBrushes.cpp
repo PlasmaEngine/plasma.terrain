@@ -456,6 +456,12 @@ const plTerrainPattern& plTerrainEditContext::GetBrushPattern() const
   return m_BrushPattern;
 }
 
+void plTerrainEditContext::SetBrush(const plTerrainBrushPreset& brush)
+{
+  m_Settings.m_Brush = brush;
+  BrushChanged();
+}
+
 void plTerrainEditContext::BrushChanged()
 {
   Notify();

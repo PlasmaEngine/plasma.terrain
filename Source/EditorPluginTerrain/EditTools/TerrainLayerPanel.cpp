@@ -770,19 +770,67 @@ void plTerrainLayerPanel::RebuildRing()
   const plUInt8 uiBase = m_pContext->GetBaseLayer();
   const bool bErase = s.m_PaintOp == plTerrainBrushOp::Erase;
   const plUInt8 uiActive = bErase ? uiBase : s.m_uiLayer;
+  const bool bBrushes = s.m_Tab == plTerrainEditTab::Sculpt;
 
   plHybridArray<plUInt8, 12> layers;
   m_pContext->GetRingLayers(layers);
 
+  // what each entry shows: a layer in the Paint tab, a brush in the Sculpt tab
+  struct RingItem
+  {
+    plString m_sName;
+    plString m_sLabel;
+    plString m_sTexture;
+    plString m_sTooltip;
+    plColorGammaUB m_Swatch;
+    bool m_bActive = false;
+  };
+  plHybridArray<RingItem, 12> items;
+  plString sActiveName;
+  {
+    plHybridArray<plTerrainEditContext::BrushRow, 16> brushes;
+    if (bBrushes)
+      m_pContext->GetBrushRows(brushes);
+
+    plStringBuilder sTip;
+    for (plUInt8 uiEntry : layers)
+    {
+      RingItem& item = items.ExpandAndGetRef();
+      if (bBrushes)
+      {
+        const plTerrainEditContext::BrushRow& brush = brushes[uiEntry];
+        item.m_sName = brush.m_sName;
+        item.m_sLabel = brush.m_sName;
+        item.m_sTexture = brush.m_sThumbnail;
+        item.m_Swatch = BrushSwatch(brush.m_Kind);
+        item.m_bActive = m_pContext->IsBrushRowActive(brush);
+        sTip.SetFormat("Sculpt with {}", brush.m_sName);
+      }
+      else
+      {
+        const plTerrainLayerInfo info = m_pContext->GetLayerInfo(uiEntry);
+        item.m_sName = info.m_sName;
+        item.m_sLabel = uiEntry == uiBase ? plString("Base") : info.m_sName;
+        item.m_sTexture = info.m_sTexture;
+        item.m_Swatch = info.m_Swatch;
+        item.m_bActive = uiEntry == uiActive;
+        if (uiEntry == uiBase)
+          sTip.SetFormat("Erase to {}, the base layer", info.m_sName);
+        else
+          sTip.SetFormat("Paint {} (slot {})", info.m_sName, uiEntry);
+      }
+      item.m_sTooltip = sTip;
+      if (item.m_bActive)
+        sActiveName = (!bBrushes && bErase) ? plString(plStringBuilder("Erase to ", item.m_sName)) : item.m_sName;
+    }
+  }
+
   const plVec2 vCenter = m_pContext->GetRingCenter();
 
   plStringBuilder sLayout;
-  sLayout.SetFormat("{}|{}|{}|{}|", plArgF(vCenter.x, 0), plArgF(vCenter.y, 0), uiActive, bErase);
-  for (plUInt8 uiLayer : layers)
-  {
-    const plTerrainLayerInfo info = m_pContext->GetLayerInfo(uiLayer);
-    sLayout.AppendFormat("{}:{}:{};", uiLayer, info.m_sName, info.m_sTexture);
-  }
+  sLayout.SetFormat("{}|{}|{}|", plArgF(vCenter.x, 0), plArgF(vCenter.y, 0), sActiveName);
+  for (const RingItem& item : items)
+    sLayout.AppendFormat("{}:{}:{};", item.m_sName, item.m_sTexture, item.m_bActive);
 
   if (sLayout == m_sRingLayout)
     return;
@@ -804,13 +852,13 @@ void plTerrainLayerPanel::RebuildRing()
   for (plUInt32 i = 0; i < layers.GetCount(); ++i)
   {
     const plUInt8 uiLayer = layers[i];
-    const plTerrainLayerInfo info = m_pContext->GetLayerInfo(uiLayer);
-    const bool bActive = uiLayer == uiActive;
+    const RingItem& item = items[i];
+    const bool bActive = item.m_bActive;
     const plVec2 vEntry = vLocalCenter + plTerrainEditContext::GetRingEntryOffset(i, layers.GetCount());
     const float x = vEntry.x - fSize * 0.5f;
     const float y = vEntry.y - fSize * 0.5f;
 
-    plStringBuilder sName, sThumb, sTip;
+    plStringBuilder sName, sThumb;
     sName.SetFormat("Layers.RingPick_{}", uiLayer);
     sThumb.SetFormat("Layers.RingThumb_{}", uiLayer);
 
@@ -832,11 +880,11 @@ void plTerrainLayerPanel::RebuildRing()
 
     plUiPanel* pFace = Panel(pEntry);
     Place(pFace, 2.0f, 2.0f, fSize - 4.0f, fSize - 4.0f);
-    pFace->m_Color = info.m_Swatch;
+    pFace->m_Color = item.m_Swatch;
     pFace->m_vCornerRadius = plVec4((fSize - 4.0f) * 0.5f);
     pFace->m_bClipChildren = true;
 
-    const plString sThumbnail = info.m_sTexture.IsEmpty() ? plString() : plEditorUiThumbnailCache::Get(info.m_sTexture);
+    const plString sThumbnail = item.m_sTexture.IsEmpty() ? plString() : plEditorUiThumbnailCache::Get(item.m_sTexture);
     if (!sThumbnail.IsEmpty())
     {
       board.SetEntryValue(sThumb, sThumbnail);
@@ -848,16 +896,12 @@ void plTerrainLayerPanel::RebuildRing()
       Place(pImage, 0.0f, 0.0f, fSize - 4.0f, fSize - 4.0f);
     }
 
-    plUiText* pLabel = Label(pFace, uiLayer == uiBase ? plStringView("Base") : info.m_sName.GetView(), 2.0f, fSize - 4.0f - 15.0f, fSize - 8.0f, 12.0f, plColorGammaUB(255, 255, 255), MinFontSize - 1);
+    plUiText* pLabel = Label(pFace, item.m_sLabel, 2.0f, fSize - 4.0f - 15.0f, fSize - 8.0f, 12.0f, plColorGammaUB(255, 255, 255), MinFontSize - 1);
     pLabel->m_HAlign = plUiTextHAlign::Center;
     pLabel->m_fOutlineWidth = 1.5f;
     pLabel->m_OutlineColor = plColorGammaUB(0, 0, 0, 200);
 
-    if (uiLayer == uiBase)
-      sTip.SetFormat("Erase to {}, the base layer", info.m_sName);
-    else
-      sTip.SetFormat("Paint {} (slot {})", info.m_sName, uiLayer);
-    SetToolTip(board, sName, sTip);
+    SetToolTip(board, sName, item.m_sTooltip);
 
     cover.PushBack(plRectFloat(x, y, fSize, fSize));
   }
@@ -877,10 +921,7 @@ void plTerrainLayerPanel::RebuildRing()
     pCentre->m_BorderColor = Line();
     pCentre->m_vCornerRadius = plVec4(10);
 
-    const plTerrainLayerInfo active = m_pContext->GetLayerInfo(uiActive);
-    plStringBuilder sActive;
-    sActive.SetFormat(bErase ? "Erase to {}" : "{}", active.m_sName);
-    plUiText* pName = Label(pCentre, sActive, 10.0f, 7.0f, fWidth - 20.0f, 18.0f, Foreground(), FontSize - 1);
+    plUiText* pName = Label(pCentre, sActiveName, 10.0f, 7.0f, fWidth - 20.0f, 18.0f, Foreground(), FontSize - 1);
     pName->m_hFont = GetStrongFont();
     pName->m_HAlign = plUiTextHAlign::Center;
 

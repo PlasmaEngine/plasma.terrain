@@ -298,8 +298,7 @@ void plTerrainEditContext::Notify()
 void plTerrainEditContext::SetTab(plTerrainEditTab::Enum tab)
 {
   m_Settings.m_Tab = tab;
-  if (tab != plTerrainEditTab::Paint)
-    m_bRingOpen = false;
+  m_bRingOpen = false; // its entries are the tab's
   Notify();
 }
 
@@ -658,10 +657,21 @@ void plTerrainEditContext::SetSidePanelCollapsed(bool bCollapsed)
 
 void plTerrainEditContext::GetRingLayers(plDynamicArray<plUInt8>& out_layers) const
 {
+  out_layers.Clear();
+
+  // the Sculpt tab's ring holds the Brushes panel's rows, by their index
+  if (m_Settings.m_Tab == plTerrainEditTab::Sculpt)
+  {
+    plHybridArray<BrushRow, 16> brushes;
+    GetBrushRows(brushes);
+    for (plUInt32 i = 0; i < plMath::Min(brushes.GetCount(), 12u); ++i)
+      out_layers.PushBack(static_cast<plUInt8>(i));
+    return;
+  }
+
   plHybridArray<plUInt8, 32> rows;
   GetPanelLayers(rows);
 
-  out_layers.Clear();
   out_layers.PushBack(GetBaseLayer());
   for (plUInt32 i = 0; i < plMath::Min(rows.GetCount(), 11u); ++i)
     out_layers.PushBack(rows[i]);
@@ -702,7 +712,8 @@ bool plTerrainEditContext::OpenRing()
 
 bool plTerrainEditContext::OpenRingAt(plEngineViewWidget* pView, const plVec2& vPosition)
 {
-  if (!IsEditing() || m_bStroke || m_Settings.m_Tab != plTerrainEditTab::Paint || pView == nullptr)
+  const bool bRingTab = m_Settings.m_Tab == plTerrainEditTab::Paint || m_Settings.m_Tab == plTerrainEditTab::Sculpt;
+  if (!IsEditing() || m_bStroke || !bRingTab || pView == nullptr)
     return false;
 
   // centred on the brush, moved in so the whole ring is inside the view
@@ -723,6 +734,19 @@ bool plTerrainEditContext::OpenRingAt(plEngineViewWidget* pView, const plVec2& v
 
 void plTerrainEditContext::PickRingLayer(plUInt8 uiLayer)
 {
+  if (m_Settings.m_Tab == plTerrainEditTab::Sculpt)
+  {
+    plHybridArray<BrushRow, 16> brushes;
+    GetBrushRows(brushes);
+    if (uiLayer < brushes.GetCount())
+    {
+      const plStatus used = UseBrush(brushes[uiLayer]);
+      if (used.Failed())
+        plLog::Warning("Terrain: {}", used.m_sMessage);
+    }
+    return;
+  }
+
   if (uiLayer == GetBaseLayer())
   {
     SetOp(plTerrainBrushOp::Erase);
@@ -1601,7 +1625,7 @@ plEditorInput plTerrainEditContext::DoKeyPressEvent(const plEditorInputEvent& e)
   }
 
   // holding Space in the Paint tab shows the quick-pick ring
-  if (e.m_Key == plEditorPlatformKey::Space && m_Settings.m_Tab == plTerrainEditTab::Paint && !e.HasModifier(plEditorInputEvent::Control) && !e.HasModifier(plEditorInputEvent::Alt))
+  if (e.m_Key == plEditorPlatformKey::Space && (m_Settings.m_Tab == plTerrainEditTab::Paint || m_Settings.m_Tab == plTerrainEditTab::Sculpt) && !e.HasModifier(plEditorInputEvent::Control) && !e.HasModifier(plEditorInputEvent::Alt))
   {
     if (m_bRingOpen || e.m_bAutoRepeat)
       return m_bRingOpen ? plEditorInput::WasExclusivelyHandled : plEditorInput::MayBeHandledByOthers;

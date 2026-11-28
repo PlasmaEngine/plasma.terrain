@@ -25,6 +25,7 @@ private:
   void Export(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
   void AddTile(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
   void Layers(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
+  void Brushes(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result);
 };
 
 // clang-format off
@@ -62,7 +63,44 @@ namespace
     {"erase", plTerrainBrushOp::Erase},
     {"hole", plTerrainBrushOp::Hole},
     {"fill", plTerrainBrushOp::FillHole},
+    {"pattern", plTerrainBrushOp::Pattern},
+    {"erode", plTerrainBrushOp::Erode},
   };
+
+  /// Sets the brush settings an MCP call names ({"PatternShape": "Ridges", "Deposition": 0.4, ...}) on a preset; the
+  /// names are plTerrainBrushPreset's properties. Returns the names it did not know.
+  plString ApplyBrushSettings(const plVariant* pSettings, plTerrainBrushPreset& inout_preset)
+  {
+    if (pSettings == nullptr || !pSettings->IsA<plVariantDictionary>())
+      return {};
+
+    plStringBuilder sUnknown;
+    for (auto it = pSettings->Get<plVariantDictionary>().GetIterator(); it.IsValid(); ++it)
+    {
+      const plAbstractProperty* pProperty = plGetStaticRTTI<plTerrainBrushPreset>()->FindPropertyByName(it.Key());
+      if (pProperty == nullptr || pProperty->GetCategory() != plPropertyCategory::Member || it.Key() == "Kind")
+      {
+        sUnknown.AppendWithSeparator(", ", it.Key());
+        continue;
+      }
+
+      const plAbstractMemberProperty* pMember = static_cast<const plAbstractMemberProperty*>(pProperty);
+      plVariant value = it.Value();
+      if (pProperty->GetFlags().IsAnySet(plPropertyFlags::IsEnum) && value.IsA<plString>())
+      {
+        plInt64 iValue = 0;
+        plStringBuilder sFull(pProperty->GetSpecificType()->GetTypeName(), "::", value.Get<plString>());
+        if (!plReflectionUtils::StringToEnumeration(pProperty->GetSpecificType(), sFull, iValue))
+        {
+          sUnknown.AppendWithSeparator(", ", it.Key());
+          continue;
+        }
+        value = iValue;
+      }
+      plReflectionUtils::SetMemberPropertyValue(pMember, &inout_preset, value);
+    }
+    return sUnknown;
+  }
 
   /// The Terrain mode of the document, started if it is not on.
   plTerrainEditContext* GetContext(plGameObjectDocument* pDocument, plMcpToolResult& out_result)
@@ -102,9 +140,9 @@ void plMcpTerrainTool::GetSupportedTools(plDynamicArray<plMcpToolDesc>& out_tool
     plMcpToolDesc& d = out_tools.ExpandAndGetRef();
     d.m_sName = "terrain_stroke";
     d.m_sDescription = "One brush stroke of the Terrain mode through world XY points (heights come from the terrain), over every heightfield under it. "
-                       "op: raise, lower, smooth, flatten, noise, paint, erase, hole, fill. One undo step; written to the tiles' DDS files when the scene saves. "
+                       "op: raise, lower, smooth, flatten, noise, paint, erase, hole, fill, pattern, erode; 'brush' sets the brush's own settings (plTerrainBrushPreset properties, e.g. PatternShape, PatternTile, PatternRotation, PatternScale, PatternAmount, ErosionType, ErosionIterations, Deposition, Talus, DepositLayer, PaintThroughPattern). One undo step; written to the tiles' DDS files when the scene saves. "
                        "Starts the Terrain mode in the document. Returns the tiles, the dabs and the CPU time.";
-    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,"points":{"type":"array","items":{"type":"array","items":{"type":"number"}},"description":"[[x, y], ...] world metres"},"op":{"type":"string"},"radius":{"type":"number"},"strength":{"type":"number"},"falloff":{"type":"number"},"layer":{"type":"number","description":"paint: the layer slot 0 to 31"},"targetHeight":{"type":"number","description":"flatten: world Z; else where the stroke starts"},"noiseScale":{"type":"number"}},"required":["document","points","op"]})";
+    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,"points":{"type":"array","items":{"type":"array","items":{"type":"number"}},"description":"[[x, y], ...] world metres"},"op":{"type":"string"},"radius":{"type":"number"},"strength":{"type":"number"},"falloff":{"type":"number"},"layer":{"type":"number","description":"paint: the layer slot 0 to 31"},"targetHeight":{"type":"number","description":"flatten: world Z; else where the stroke starts"},"noiseScale":{"type":"number"},"brush":{"type":"object","description":"the brush's own settings by property name"}},"required":["document","points","op"]})";
   }
   {
     plMcpToolDesc& d = out_tools.ExpandAndGetRef();
@@ -138,6 +176,14 @@ void plMcpTerrainTool::GetSupportedTools(plDynamicArray<plMcpToolDesc>& out_tool
                        "and beside an existing tile. The new tile is made like its neighbour (cells, size, material, base layer, collision, height scale) and its "
                        "heights continue the neighbours' edges, so the shared edge matches. Starts the Terrain mode. One undo step.";
     d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,"x":{"type":"number"},"y":{"type":"number"}},"required":["document","x","y"]})";
+  }
+  {
+    plMcpToolDesc& d = out_tools.ExpandAndGetRef();
+    d.m_sName = "terrain_brushes";
+    d.m_sDescription = "The Sculpt tab's Brushes panel: its rows (the built-in brushes, then the project's Terrain Brush assets) with their key, asset "
+                       "GUID and whether each is in use, and whether the panel is collapsed. Optionally first uses a row by index ('use'), saves the "
+                       "mode's brush as a new Terrain Brush asset ('new', returns 'created') or into the asset it came from ('save'). Starts the Terrain mode.";
+    d.m_sInputSchema = R"({"type":"object","properties":{)" PL_TERRAIN_DOC R"(,"use":{"type":"number"},"new":{"type":"boolean"},"save":{"type":"boolean"}},"required":["document"]})";
   }
   {
     plMcpToolDesc& d = out_tools.ExpandAndGetRef();
@@ -178,6 +224,8 @@ void plMcpTerrainTool::Execute(plStringView sToolName, const plVariantDictionary
     AddTile(pDocument, arguments, out_result);
   else if (sToolName == "terrain_layers")
     Layers(pDocument, arguments, out_result);
+  else if (sToolName == "terrain_brushes")
+    Brushes(pDocument, arguments, out_result);
   else
     out_result.SetError("Unknown terrain tool.");
 }
@@ -231,6 +279,19 @@ void plMcpTerrainTool::Stroke(plGameObjectDocument* pDocument, const plVariantDi
     pContext->SetLayer(static_cast<plUInt8>(p->ConvertTo<plUInt32>()));
   if (const plVariant* p = args.GetValue("noiseScale"))
     pContext->SetNoiseScale(p->ConvertTo<float>());
+  if (const plVariant* p = args.GetValue("brush"))
+  {
+    plTerrainBrushPreset brush = pContext->GetSettings().m_Brush;
+    const plString sUnknown = ApplyBrushSettings(p, brush);
+    if (!sUnknown.IsEmpty())
+    {
+      plStringBuilder sError;
+      sError.SetFormat("Unknown brush settings: {}. They are plTerrainBrushPreset's properties.", sUnknown);
+      out_result.SetError(sError);
+      return;
+    }
+    pContext->SetBrush(brush);
+  }
   if (const plVariant* p = args.GetValue("targetHeight"))
     pContext->SetFlattenTarget(p->ConvertTo<float>());
   else if (pOp->m_Op == plTerrainBrushOp::Flatten)
@@ -392,6 +453,89 @@ void plMcpTerrainTool::Layers(plGameObjectDocument* pDocument, const plVariantDi
 
   // the brush
   s.AppendFormat(R"(},"brush":{"radius":{},"strength":{},"softness":{}}})", plArgF(settings.m_fRadius, 3), plArgF(settings.m_fStrength, 3), plArgF(settings.m_fFalloff, 3));
+}
+
+void plMcpTerrainTool::Brushes(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)
+{
+  plTerrainEditContext* pContext = GetContext(pDocument, out_result);
+  if (pContext == nullptr)
+    return;
+
+  plHybridArray<plTerrainEditContext::BrushRow, 16> rows;
+  pContext->GetBrushRows(rows);
+
+  if (const plVariant* p = args.GetValue("use"))
+  {
+    const plUInt32 uiRow = p->ConvertTo<plUInt32>();
+    if (uiRow >= rows.GetCount())
+    {
+      plStringBuilder sError;
+      sError.SetFormat("'use' must be a row index below {}.", rows.GetCount());
+      out_result.SetError(sError);
+      return;
+    }
+    pContext->SetTab(plTerrainEditTab::Sculpt);
+    const plStatus used = pContext->UseBrush(rows[uiRow]);
+    if (used.Failed())
+    {
+      out_result.SetError(used.m_sMessage);
+      return;
+    }
+  }
+
+  plString sNew;
+  if (const plVariant* p = args.GetValue("new"); p != nullptr && p->ConvertTo<bool>())
+  {
+    const plStatus saved = pContext->SaveBrushAsNew(sNew);
+    if (saved.Failed())
+    {
+      out_result.SetError(saved.m_sMessage);
+      return;
+    }
+    pContext->GetBrushRows(rows);
+  }
+
+  if (const plVariant* p = args.GetValue("save"); p != nullptr && p->ConvertTo<bool>())
+  {
+    const plStatus saved = pContext->SaveBrushToAsset();
+    if (saved.Failed())
+    {
+      out_result.SetError(saved.m_sMessage);
+      return;
+    }
+  }
+
+  auto appendString = [](plStringBuilder& s, plStringView sText)
+  {
+    s.Append("\"");
+    for (auto it = sText.GetIteratorFront(); it.IsValid(); ++it)
+    {
+      const plUInt32 c = it.GetCharacter();
+      if (c == '"' || c == '\\')
+        s.Append('\\');
+      s.Append(c);
+    }
+    s.Append("\"");
+  };
+
+  plStringBuilder& s = out_result.m_sText;
+  s = R"({"rows":[)";
+  for (plUInt32 i = 0; i < rows.GetCount(); ++i)
+  {
+    s.AppendFormat(R"({}{"index":{},"key":{},"name":)", i > 0 ? "," : "", i, i < 8 ? i + 1 : 0);
+    appendString(s, rows[i].m_sName);
+    s.Append(R"(,"asset":)");
+    appendString(s, rows[i].m_sAsset);
+    s.AppendFormat(R"(,"active":{}})", pContext->IsBrushRowActive(rows[i]) ? "true" : "false");
+  }
+  s.Append(R"(],"collapsed":)");
+  s.Append(pContext->GetSettings().m_bBrushPanelCollapsed ? "true" : "false");
+  if (!sNew.IsEmpty())
+  {
+    s.Append(R"(,"created":)");
+    appendString(s, sNew);
+  }
+  s.Append("}");
 }
 
 void plMcpTerrainTool::Sample(plGameObjectDocument* pDocument, const plVariantDictionary& args, plMcpToolResult& out_result)

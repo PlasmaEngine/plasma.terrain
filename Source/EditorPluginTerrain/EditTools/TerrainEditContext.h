@@ -194,6 +194,9 @@ public:
   void SetBrushSettingValue(plStringView sId, float fValue);
   void CycleBrushChoice(plStringView sId);
 
+  /// Replaces the brush's own settings (Radius, Strength and Softness stay the mode's).
+  void SetBrush(const plTerrainBrushPreset& brush);
+
   /// The pattern the brush uses (built when its pattern settings change).
   const plTerrainPattern& GetBrushPattern() const;
   ///@}
@@ -210,7 +213,8 @@ public:
   plEngineViewWidget* GetRingView() const { return m_bRingOpen ? m_pRingView : nullptr; }
   plVec2 GetRingCenter() const { return m_vRingCenter; } ///< logical units of the ring's view
 
-  /// The ring's layers in order, clockwise from the top: the base layer, then GetPanelLayers().
+  /// The ring's entries in order, clockwise from the top. Paint tab: layers, the base layer first, then
+  /// GetPanelLayers(). Sculpt tab: indices into GetBrushRows(). PickRingLayer() takes the same values.
   void GetRingLayers(plDynamicArray<plUInt8>& out_layers) const;
 
   /// The ring entry at a position in the ring's view, -1 over the centre or outside.
