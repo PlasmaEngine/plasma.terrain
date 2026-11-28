@@ -3,6 +3,8 @@
 #include <Foundation/Reflection/Reflection.h>
 #include <Foundation/Types/Delegate.h>
 #include <Foundation/Types/Enum.h>
+#include <TerrainPlugin/Editing/TerrainErosion.h>
+#include <TerrainPlugin/Editing/TerrainPattern.h>
 #include <TerrainPlugin/Editing/TerrainTileData.h>
 
 /// \brief What a terrain tool dab does to the vertices under it.
@@ -20,6 +22,8 @@ struct PL_TERRAINPLUGIN_DLL plTerrainBrushOp
     Erase,    ///< Paints BaseLayer, taking the other layers back out.
     Hole,     ///< Makes the vertices a hole where the weight is at least one half.
     FillHole, ///< Closes holes where the weight is above zero.
+    Pattern,  ///< Raises the ground toward its height at the stroke's start plus Pattern x Amount (Invert: cuts it in).
+    Erode,    ///< Thermal and/or hydraulic erosion under the brush (plTerrainTileSet::ApplyStamp; across tiles).
 
     Default = Raise
   };
@@ -40,6 +44,14 @@ struct PL_TERRAINPLUGIN_DLL plTerrainBrushStamp
   plUInt8 m_uiLayer = 0;                 ///< Paint.
   plUInt8 m_uiBaseLayer = 0;             ///< Erase, FillHole.
   plUInt32 m_uiLockedLayers = 0;         ///< Paint and Erase: bit N set keeps the weight of layer N (0 to 31) as it is.
+
+  /// Pattern: the mask it raises the ground by. Paint and Erase: when set, the weight is multiplied by it. Not owned.
+  const plTerrainPattern* m_pPattern = nullptr;
+  plTerrainPatternMapping m_PatternMapping;
+  bool m_bInvert = false;                ///< Pattern: lowers the ground by the pattern instead.
+
+  plTerrainErosionSettings m_Erosion;    ///< Erode.
+  plUInt8 m_uiDepositLayer = 255;        ///< Erode: painted where sediment settles; 255 for none.
 };
 
 /// \brief The weight of a dab at a distance from its centre: 1 inside the hard core, 0 at the radius, smoothstep between.
@@ -73,7 +85,10 @@ struct PL_TERRAINPLUGIN_DLL plTerrainDirtyRect
 /// dab over several tiles is applied to each of them; tiles of one terrain share their edge vertices, and since every
 /// operation depends only on the world position (and, for Smooth, on \a smoothLookup across the edge), both copies of
 /// an edge vertex get the same value. Returns the vertices that changed.
-PL_TERRAINPLUGIN_DLL plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTileOrigin, float fGridSpacing, const plTerrainBrushStamp& stamp, const plTerrainHeightLookup& smoothLookup = {});
+///
+/// \a pStrokeBase is the tile as it was when the stroke started (same size), which Pattern raises toward; without it
+/// Pattern raises from the heights as they are.
+PL_TERRAINPLUGIN_DLL plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTileOrigin, float fGridSpacing, const plTerrainBrushStamp& stamp, const plTerrainHeightLookup& smoothLookup = {}, const plTerrainTileData* pStrokeBase = nullptr);
 
 /// \brief Adds \a fAmount (0 to 1) of \a uiLayer to packed layers, keeping the three strongest and the total at full
 /// weight. Holes are left alone.

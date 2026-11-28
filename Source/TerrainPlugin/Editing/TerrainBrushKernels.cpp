@@ -13,6 +13,8 @@ PL_BEGIN_STATIC_REFLECTED_ENUM(plTerrainBrushOp, 1)
   PL_ENUM_CONSTANT(plTerrainBrushOp::Erase),
   PL_ENUM_CONSTANT(plTerrainBrushOp::Hole),
   PL_ENUM_CONSTANT(plTerrainBrushOp::FillHole),
+  PL_ENUM_CONSTANT(plTerrainBrushOp::Pattern),
+  PL_ENUM_CONSTANT(plTerrainBrushOp::Erode),
 PL_END_STATIC_REFLECTED_ENUM;
 // clang-format on
 
@@ -230,7 +232,7 @@ plUInt64 plTerrainFillHole(plUInt64 uiPacked, plUInt8 uiBaseLayer)
   return Pack(s);
 }
 
-plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTileOrigin, float fGridSpacing, const plTerrainBrushStamp& stamp, const plTerrainHeightLookup& smoothLookup)
+plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTileOrigin, float fGridSpacing, const plTerrainBrushStamp& stamp, const plTerrainHeightLookup& smoothLookup, const plTerrainTileData* pStrokeBase)
 {
   plTerrainDirtyRect dirty;
 
@@ -299,7 +301,11 @@ plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTile
       if (w <= 0.0f)
         continue;
 
-      const float fEffect = fStrength * w;
+      // a pattern on Paint and Erase paints through it
+      const bool bMasked = stamp.m_pPattern != nullptr && (op == plTerrainBrushOp::Paint || op == plTerrainBrushOp::Erase);
+      const float fEffect = fStrength * w * (bMasked ? stamp.m_PatternMapping.Evaluate(*stamp.m_pPattern, vWorld, stamp.m_vCenter, stamp.m_fRadius) : 1.0f);
+      if (bMasked && fEffect <= 0.0f)
+        continue;
 
       if (bLayers)
       {
@@ -368,6 +374,22 @@ plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTile
         case plTerrainBrushOp::Noise:
           fNew = fOld + plTerrainNoise2D(vWorld / plMath::Max(stamp.m_fNoiseScale, 0.01f)) * stamp.m_fAmount * fEffect;
           break;
+
+        case plTerrainBrushOp::Pattern:
+        {
+          if (stamp.m_pPattern == nullptr)
+            break;
+
+          // toward the height at the stroke's start plus the pattern, and only that way: later dabs of a stroke add to
+          // what earlier ones raised instead of pulling it back, and rubbing over a spot does not pile it up
+          const float fBase = (pStrokeBase != nullptr && pStrokeBase->GetCellsPerSide() == ref_tile.GetCellsPerSide()) ? pStrokeBase->GetHeight(x, y) : fOld;
+          const float fPattern = stamp.m_PatternMapping.Evaluate(*stamp.m_pPattern, vWorld, stamp.m_vCenter, stamp.m_fRadius);
+          const float fTarget = fBase + (stamp.m_bInvert ? -fPattern : fPattern) * stamp.m_fAmount;
+          const bool bToward = stamp.m_bInvert ? fTarget < fOld : fTarget > fOld;
+          if (bToward)
+            fNew = fOld + (fTarget - fOld) * plMath::Min(1.0f, fEffect);
+          break;
+        }
 
         default:
           break;

@@ -19,6 +19,7 @@ public:
     plVec3 m_vOrigin = plVec3::MakeZero(); ///< world position of vertex (0, 0) at height 0
     float m_fGridSpacing = 1.0f;
     bool m_bEditable = true;               ///< false: read (raycasts, Smooth across its edge) but never changed
+    const plTerrainTileData* m_pStrokeBase = nullptr; ///< the tile when the current stroke reached it (Pattern), or null
   };
 
   void Clear() { m_Tiles.Clear(); }
@@ -34,6 +35,16 @@ public:
   /// target is a world Z. \a out_dirty gets one rectangle per tile (empty for tiles it did not change). Returns whether
   /// anything changed.
   bool ApplyStamp(const plTerrainBrushStamp& stamp, plDynamicArray<plTerrainDirtyRect>& out_dirty);
+
+  /// The vertices within a circle as one region on the grid of the first tile there, across tile edges, with world
+  /// heights. Each vertex's weight is the brush weight times \a fStrength where every tile holding it is editable, and 0
+  /// where one is not or no tile holds it. False when no tile is under the circle.
+  bool GatherRegion(plVec2 vCenter, float fRadius, float fSoftness, float fStrength, plTerrainHeightRegion& out_region) const;
+
+  /// Writes a region's changed heights back into every editable tile that holds each vertex, so shared edges stay equal.
+  /// With uiDepositLayer < 255, where a height rose that layer is painted by how much (a quarter metre paints it fully),
+  /// keeping uiLockedLayers. out_dirty gets one rectangle per tile.
+  void ScatterRegion(const plTerrainHeightRegion& before, const plTerrainHeightRegion& after, plUInt8 uiDepositLayer, plUInt8 uiBaseLayer, plUInt32 uiLockedLayers, plDynamicArray<plTerrainDirtyRect>& out_dirty);
 
   /// The terrain height (world Z) at a world XY, bilinear between the vertices; false off the tiles and over holes.
   bool SampleHeight(plVec2 vPosition, float& out_fHeight, plUInt32* out_pTile = nullptr) const;

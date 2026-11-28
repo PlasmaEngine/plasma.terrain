@@ -57,10 +57,129 @@ void plTerrainTileSet::FindTiles(plVec2 vCenter, float fRadius, plDynamicArray<p
   }
 }
 
+bool plTerrainTileSet::GatherRegion(plVec2 vCenter, float fRadius, float fSoftness, float fStrength, plTerrainHeightRegion& out_region) const
+{
+  plHybridArray<plUInt32, 16> tiles;
+  FindTiles(vCenter, fRadius, tiles);
+  if (tiles.IsEmpty())
+    return false;
+
+  // the grid of the first tile; tiles of one terrain share it
+  const Tile& reference = m_Tiles[tiles[0]];
+  const float fSpacing = reference.m_fGridSpacing;
+  const plVec2 vRefOrigin = reference.m_vOrigin.GetAsVec2();
+  const plInt32 x0 = static_cast<plInt32>(plMath::Floor((vCenter.x - fRadius - vRefOrigin.x) / fSpacing));
+  const plInt32 y0 = static_cast<plInt32>(plMath::Floor((vCenter.y - fRadius - vRefOrigin.y) / fSpacing));
+  const plInt32 x1 = static_cast<plInt32>(plMath::Ceil((vCenter.x + fRadius - vRefOrigin.x) / fSpacing));
+  const plInt32 y1 = static_cast<plInt32>(plMath::Ceil((vCenter.y + fRadius - vRefOrigin.y) / fSpacing));
+
+  out_region.Reset(static_cast<plUInt32>(x1 - x0 + 1), static_cast<plUInt32>(y1 - y0 + 1), fSpacing, vRefOrigin + plVec2(static_cast<float>(x0), static_cast<float>(y0)) * fSpacing);
+
+  float fCenterHeight = reference.m_vOrigin.z;
+  SampleHeight(vCenter, fCenterHeight);
+
+  for (plUInt32 y = 0; y < out_region.m_uiHeight; ++y)
+  {
+    for (plUInt32 x = 0; x < out_region.m_uiWidth; ++x)
+    {
+      const plVec2 vWorld = out_region.m_vOrigin + plVec2(static_cast<float>(x), static_cast<float>(y)) * fSpacing;
+
+      bool bHeld = false, bEditable = true;
+      float fHeight = fCenterHeight;
+      for (plUInt32 uiTile : tiles)
+      {
+        const Tile& tile = m_Tiles[uiTile];
+        const plVec2 vLocal = (vWorld - tile.m_vOrigin.GetAsVec2()) / tile.m_fGridSpacing;
+        const plInt32 ix = static_cast<plInt32>(plMath::Round(vLocal.x));
+        const plInt32 iy = static_cast<plInt32>(plMath::Round(vLocal.y));
+        const plInt32 iLast = static_cast<plInt32>(tile.m_pData->GetCellsPerSide());
+        if (plMath::Abs(vLocal.x - ix) > 0.01f || plMath::Abs(vLocal.y - iy) > 0.01f || ix < 0 || iy < 0 || ix > iLast || iy > iLast)
+          continue;
+
+        fHeight = tile.m_pData->GetHeight(ix, iy) + tile.m_vOrigin.z;
+        bHeld = true;
+        bEditable &= tile.m_bEditable;
+      }
+
+      // outside the terrain the height of the brush centre stands in, so droplets see no cliff there
+      out_region.Height(x, y) = fHeight;
+      out_region.m_Weights[y * out_region.m_uiWidth + x] = (bHeld && bEditable) ? plTerrainBrushWeight((vWorld - vCenter).GetLength(), fRadius, fSoftness) * fStrength : 0.0f;
+    }
+  }
+
+  return true;
+}
+
+void plTerrainTileSet::ScatterRegion(const plTerrainHeightRegion& before, const plTerrainHeightRegion& after, plUInt8 uiDepositLayer, plUInt8 uiBaseLayer, plUInt32 uiLockedLayers, plDynamicArray<plTerrainDirtyRect>& out_dirty)
+{
+  out_dirty.Clear();
+  out_dirty.SetCount(m_Tiles.GetCount());
+
+  const plVec2 vRegionCenter = after.m_vOrigin + plVec2(static_cast<float>(after.m_uiWidth - 1), static_cast<float>(after.m_uiHeight - 1)) * (0.5f * after.m_fSpacing);
+  plHybridArray<plUInt32, 16> tiles;
+  FindTiles(vRegionCenter, 0.5f * plMath::Max(after.m_uiWidth, after.m_uiHeight) * after.m_fSpacing * 1.5f, tiles);
+
+  for (plUInt32 uiTile : tiles)
+  {
+    Tile& tile = m_Tiles[uiTile];
+    if (!tile.m_bEditable)
+      continue;
+
+    const plInt32 iLast = static_cast<plInt32>(tile.m_pData->GetCellsPerSide());
+    for (plUInt32 y = 0; y < after.m_uiHeight; ++y)
+    {
+      for (plUInt32 x = 0; x < after.m_uiWidth; ++x)
+      {
+        const plUInt32 i = y * after.m_uiWidth + x;
+        if (after.m_Weights[i] <= 0.0f || after.m_Heights[i] == before.m_Heights[i])
+          continue;
+
+        const plVec2 vWorld = after.m_vOrigin + plVec2(static_cast<float>(x), static_cast<float>(y)) * after.m_fSpacing;
+        const plVec2 vLocal = (vWorld - tile.m_vOrigin.GetAsVec2()) / tile.m_fGridSpacing;
+        const plInt32 ix = static_cast<plInt32>(plMath::Round(vLocal.x));
+        const plInt32 iy = static_cast<plInt32>(plMath::Round(vLocal.y));
+        if (plMath::Abs(vLocal.x - ix) > 0.01f || plMath::Abs(vLocal.y - iy) > 0.01f || ix < 0 || iy < 0 || ix > iLast || iy > iLast)
+          continue;
+
+        tile.m_pData->SetHeight(ix, iy, after.m_Heights[i] - tile.m_vOrigin.z);
+        out_dirty[uiTile].Add(ix, iy);
+
+        // sediment that settled paints the deposit layer
+        const float fRise = after.m_Heights[i] - before.m_Heights[i];
+        if (uiDepositLayer != 255 && fRise > 0.0f)
+        {
+          tile.m_pData->EnsureLayers(uiBaseLayer);
+          const plUInt64 uiOld = tile.m_pData->GetLayers(ix, iy);
+          tile.m_pData->SetLayers(ix, iy, plTerrainAddLayer(uiOld, uiDepositLayer, plMath::Min(1.0f, fRise / 0.25f), uiLockedLayers));
+        }
+      }
+    }
+  }
+}
+
 bool plTerrainTileSet::ApplyStamp(const plTerrainBrushStamp& stamp, plDynamicArray<plTerrainDirtyRect>& out_dirty)
 {
   out_dirty.Clear();
   out_dirty.SetCount(m_Tiles.GetCount());
+
+  // erosion moves material between vertices of different tiles, so it works on one region across them
+  if (stamp.m_Op == plTerrainBrushOp::Erode)
+  {
+    plTerrainHeightRegion region;
+    if (!GatherRegion(stamp.m_vCenter, stamp.m_fRadius, stamp.m_fSoftness, plMath::Clamp(stamp.m_fStrength, 0.0f, 1.0f), region))
+      return false;
+
+    const plTerrainHeightRegion before = region;
+    plTerrainErode(region, stamp.m_Erosion);
+    ScatterRegion(before, region, stamp.m_uiDepositLayer, stamp.m_uiBaseLayer, stamp.m_uiLockedLayers, out_dirty);
+
+    for (const plTerrainDirtyRect& rect : out_dirty)
+    {
+      if (!rect.IsEmpty())
+        return true;
+    }
+    return false;
+  }
 
   plHybridArray<plUInt32, 16> tiles;
   FindTiles(stamp.m_vCenter, stamp.m_fRadius, tiles);
@@ -136,7 +255,7 @@ bool plTerrainTileSet::ApplyStamp(const plTerrainBrushStamp& stamp, plDynamicArr
     plTerrainBrushStamp local = stamp;
     local.m_fTargetHeight = stamp.m_fTargetHeight - tile.m_vOrigin.z;
 
-    out_dirty[uiTile] = plTerrainApplyStamp(*tile.m_pData, tile.m_vOrigin.GetAsVec2(), tile.m_fGridSpacing, local, plTerrainHeightLookup(lookup));
+    out_dirty[uiTile] = plTerrainApplyStamp(*tile.m_pData, tile.m_vOrigin.GetAsVec2(), tile.m_fGridSpacing, local, plTerrainHeightLookup(lookup), tile.m_pStrokeBase);
     bChanged |= !out_dirty[uiTile].IsEmpty();
   }
 
