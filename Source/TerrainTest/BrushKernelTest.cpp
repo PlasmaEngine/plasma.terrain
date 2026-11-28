@@ -423,3 +423,27 @@ PL_CREATE_SIMPLE_TEST(TerrainEditing, LockedLayers)
     PL_TEST_FLOAT(LayerWeight(tile.GetLayers(16, 16), 1), 0.6f, 0.005f);
   }
 }
+
+PL_CREATE_SIMPLE_TEST(TerrainEditing, ReplaceLayer)
+{
+  // grass 60 %, rock 40 %: deleting rock gives its weight to the base layer 0
+  const plUInt8 indices[3] = {1, 2, 0};
+  const plUInt8 weights[3] = {153, 102, 0};
+  const plUInt64 uiPacked = plTerrainTileData::PackLayers(indices, weights);
+
+  const plUInt64 uiNoRock = plTerrainReplaceLayer(uiPacked, 2, 0);
+  PL_TEST_FLOAT(LayerWeight(uiNoRock, 2), 0.0f, 0.0f);
+  PL_TEST_FLOAT(LayerWeight(uiNoRock, 0), 0.4f, 0.005f);
+  PL_TEST_FLOAT(LayerWeight(uiNoRock, 1), 0.6f, 0.005f);
+  PL_TEST_INT(WeightSum(uiNoRock), 255);
+
+  // into a layer that is already there: the weights merge
+  const plUInt64 uiMerged = plTerrainReplaceLayer(uiPacked, 2, 1);
+  PL_TEST_FLOAT(LayerWeight(uiMerged, 1), 1.0f, 0.0f);
+  PL_TEST_INT(WeightSum(uiMerged), 255);
+
+  // a layer that is not there, and holes, are left alone
+  PL_TEST_INT(plTerrainReplaceLayer(uiPacked, 5, 0), uiPacked);
+  const plUInt64 uiHole = plTerrainMakeHole(uiPacked);
+  PL_TEST_INT(plTerrainReplaceLayer(uiHole, 1, 0), uiHole);
+}

@@ -101,6 +101,10 @@ PL_TERRAINPLUGIN_DLL plUInt64 plTerrainAddLayer(plUInt64 uiPacked, plUInt8 uiLay
 /// bring them back.
 PL_TERRAINPLUGIN_DLL plUInt64 plTerrainMakeHole(plUInt64 uiPacked);
 
+/// \brief Gives layer uiFrom's weight to layer uiTo (deleting a layer: its ground shows uiTo). The total stays the same;
+/// holes are left alone.
+PL_TERRAINPLUGIN_DLL plUInt64 plTerrainReplaceLayer(plUInt64 uiPacked, plUInt8 uiFrom, plUInt8 uiTo);
+
 /// \brief Closes a hole made by plTerrainMakeHole(), restoring the layers it kept (or \a uiBaseLayer if there were none).
 PL_TERRAINPLUGIN_DLL plUInt64 plTerrainFillHole(plUInt64 uiPacked, plUInt8 uiBaseLayer);
 

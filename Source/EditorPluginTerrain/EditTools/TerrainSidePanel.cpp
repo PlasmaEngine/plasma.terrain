@@ -110,6 +110,7 @@ namespace plTerrainSidePanelDetail
     const float fRowWidth = fWidth - 2.0f * RowsPadding;
     const float fNameX = RowPadding + KeyColumn + ColumnGap + ThumbSize + ColumnGap;
     const bool bLock = !row.m_sLockElement.IsEmpty();
+    const plUInt32 uiButtons = (bLock ? 1 : 0) + (row.m_sDeleteElement.IsEmpty() ? 0 : 1) + (row.m_sOpenElement.IsEmpty() ? 0 : 1);
 
     plUiElement* pRow = nullptr;
     if (row.m_sElement.IsEmpty())
@@ -147,7 +148,7 @@ namespace plTerrainSidePanelDetail
     plStringBuilder sThumb(row.m_sElement.IsEmpty() ? plStringView("Side.Footer") : row.m_sElement.GetView(), ".Thumb");
     plTerrainSidePanel::BuildThumbnail(pRow, row, RowPadding + KeyColumn + ColumnGap, (SideRowHeight - ThumbSize) * 0.5f, ThumbSize, ref_board, sThumb);
 
-    const float fNameWidth = fRowWidth - fNameX - RowPadding - (bLock ? ColumnGap + LockSize : 0.0f);
+    const float fNameWidth = fRowWidth - fNameX - RowPadding - (uiButtons > 0 ? ColumnGap + uiButtons * LockSize : 0.0f);
     const plColorGammaUB nameColor = row.m_bActive ? Foreground() : plColorGammaUB(Foreground().r, Foreground().g, Foreground().b, 220);
     plUiText* pName = Label(pRow, row.m_sName, fNameX, row.m_fBar >= 0.0f ? 7.0f : 9.0f, fNameWidth, 18.0f, nameColor, FontSize);
     pName->m_hFont = GetStrongFont();
@@ -168,18 +169,27 @@ namespace plTerrainSidePanelDetail
       }
     }
 
-    if (bLock)
+    // the row's buttons are siblings over its right end, so each is its own button: open, delete, lock
+    float fButtonX = RowsPadding + fRowWidth - RowPadding - uiButtons * LockSize;
+    auto rowButton = [&](Icon icon, plStringView sElement, plStringView sTooltip, plColorGammaUB color)
     {
-      // a sibling over the row's right end, so the lock is its own button
-      plUiButton* pLock = IconButton(pRoot, row.m_bLocked ? Icon::Locked : Icon::Unlocked, row.m_sLockElement);
-      Place(pLock, RowsPadding + fRowWidth - RowPadding - LockSize, y + (SideRowHeight - LockSize) * 0.5f, LockSize, LockSize);
-      for (plUiElement* pChild : pLock->m_Children)
+      plUiButton* pButton = IconButton(pRoot, icon, sElement);
+      Place(pButton, fButtonX, y + (SideRowHeight - LockSize) * 0.5f, LockSize, LockSize);
+      for (plUiElement* pChild : pButton->m_Children)
       {
         if (plUiVisualElement* pVisual = plDynamicCast<plUiVisualElement*>(pChild))
-          pVisual->m_Color = row.m_bLocked ? Accent() : Dim();
+          pVisual->m_Color = color;
       }
-      SetToolTip(ref_board, row.m_sLockElement, row.m_sLockTooltip);
-    }
+      SetToolTip(ref_board, sElement, sTooltip);
+      fButtonX += LockSize;
+    };
+
+    if (!row.m_sOpenElement.IsEmpty())
+      rowButton(Icon::Open, row.m_sOpenElement, row.m_sOpenTooltip, Dim());
+    if (!row.m_sDeleteElement.IsEmpty())
+      rowButton(Icon::Remove, row.m_sDeleteElement, row.m_sDeleteTooltip, Dim());
+    if (bLock)
+      rowButton(row.m_bLocked ? Icon::Locked : Icon::Unlocked, row.m_sLockElement, row.m_sLockTooltip, row.m_bLocked ? Accent() : Dim());
   }
 } // namespace plTerrainSidePanelDetail
 

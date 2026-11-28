@@ -23,6 +23,11 @@ struct plTerrainSidePanelRow
   float m_fBar = -1.0f;         ///< 0 to 1 under the name (a layer's coverage); below 0 for no bar
   bool m_bActive = false;
 
+  plString m_sOpenElement;      ///< an open button (the layer's texture); empty for none
+  plString m_sOpenTooltip;
+  plString m_sDeleteElement;    ///< a delete button; empty for none
+  plString m_sDeleteTooltip;
+
   plString m_sLockElement;      ///< a lock button at the row's end; empty for none
   bool m_bLocked = false;
   plString m_sLockTooltip;

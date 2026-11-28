@@ -119,7 +119,7 @@ namespace
     plReflectionSerializer::ReadObjectPropertiesFromBinary(reader, *plGetStaticRTTI<plTerrainBrushPreset>(), &preset);
 
     plStringBuilder sKey, sGuid;
-    sKey.SetFormat("asset-{}-{}", plConversionUtils::ToString(asset.m_Data.m_Guid, sGuid), stats.m_LastModificationTime.GetInt64(plSIUnitOfTime::Second));
+    sKey.SetFormat("asset2-{}-{}", plConversionUtils::ToString(asset.m_Data.m_Guid, sGuid), stats.m_LastModificationTime.GetInt64(plSIUnitOfTime::Second));
     return plTerrainThumbnails::ForBrush(preset, sKey);
   }
 
@@ -162,7 +162,7 @@ void plTerrainEditContext::GetBrushRows(plDynamicArray<BrushRow>& out_rows) cons
 
     plTerrainBrushPreset preset;
     preset.m_Kind = builtIn.m_Kind;
-    row.m_sThumbnail = plTerrainThumbnails::ForBrush(preset, plStringBuilder("builtin-", builtIn.m_szName, "-1"));
+    row.m_sThumbnail = plTerrainThumbnails::ForBrush(preset, plStringBuilder("builtin-", builtIn.m_szName, "-2"));
   }
 
   if (plAssetCurator::GetSingleton() == nullptr)

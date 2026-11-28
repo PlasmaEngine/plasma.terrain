@@ -4,7 +4,9 @@
 #include <EditorFramework/EngineShell/EngineViewPanel.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditContext.h>
 #include <EditorPluginTerrain/EditTools/TerrainEditUi.h>
+#include <EditorFramework/Assets/EngineAssetPicker.h>
 #include <EditorPluginTerrain/EditTools/TerrainLayerPanel.h>
+#include <GuiFoundation/UIServices/UIServices.h>
 #include <EditorUi/Content.h>
 #include <EditorUi/Surface.h>
 #include <EditorUi/Tiles.h>
@@ -253,6 +255,41 @@ void plTerrainLayerPanel::Activate(plStringView sElement)
     if (saved.Failed())
       plLog::Warning("Terrain: the brush was not saved: {}", saved.m_sMessage);
   }
+  else if (sElement == "Layers.AddLayer")
+  {
+    plEngineAssetPicker::Result picked;
+    if (plEngineAssetPicker::PickAsset(nullptr, plUuid(), "CompatibleAsset_Texture_2D", picked, "Texture for the new terrain layer"))
+    {
+      plUInt8 uiNew = 0;
+      const plStatus added = m_pContext->AddLayer(picked.m_Guid, uiNew);
+      if (added.Failed())
+        plEditorUiServices::MessageBoxWarning(plFmt("The layer was not added: {}", added.m_sMessage));
+    }
+  }
+  else if (sElement == "Layers.OpenMaterial")
+  {
+    m_pContext->OpenMaterial().LogFailure();
+  }
+  else if (ParseIndex(sElement, "Layers.OpenLayer_", uiLayer))
+  {
+    const plStatus opened = m_pContext->OpenLayerTexture(uiLayer);
+    if (opened.Failed())
+      plEditorUiServices::MessageBoxWarning(plFmt("{}", opened.m_sMessage));
+  }
+  else if (ParseIndex(sElement, "Layers.DeleteLayer_", uiLayer))
+  {
+    const plTerrainLayerInfo info = m_pContext->GetLayerInfo(uiLayer);
+    const plEditorUiMessageButton::Enum answer = plEditorUiServices::MessageBoxQuestion(
+      plFmt("Delete the layer '{}'?\n\nEvery tile's ground painted with it shows the base layer again; Ctrl+Z brings the paint back.{}", info.m_sName,
+        m_pContext->IsMaterialInProject() ? "\nIts slot in the terrain material is freed (that part is not undone)." : ""),
+      plEditorUiMessageButton::Yes | plEditorUiMessageButton::Cancel, plEditorUiMessageButton::Cancel);
+    if (answer == plEditorUiMessageButton::Yes)
+    {
+      const plStatus removed = m_pContext->RemoveLayer(uiLayer);
+      if (removed.Failed())
+        plEditorUiServices::MessageBoxWarning(plFmt("{}", removed.m_sMessage));
+    }
+  }
   else if (sElement.StartsWith("Layers.Choice_"))
   {
     plStringView sId = sElement;
@@ -394,6 +431,7 @@ plString plTerrainLayerPanel::ComputeLayout() const
 
   plStringBuilder sLayout;
   sLayout.SetFormat("{}|{}|{}|{}|{}|{}|{}|{}|{}|", m_pContext->IsEditing(), (int)s.m_Tab, (int)s.m_PaintOp, (int)s.m_SculptOp, s.m_uiLayer, s.m_uiLockedLayers, m_pContext->GetBaseLayer(), m_pContext->IsSidePanelCollapsed(), s.m_sBrushAsset);
+  sLayout.AppendFormat("{}|{}|", m_pContext->GetMaterial(), m_pContext->IsMaterialInProject());
 
   plHybridArray<plTerrainEditContext::BrushSetting, 8> settings;
   plTerrainEditContext::GetBrushSettings(s.GetOp(), settings);
@@ -521,6 +559,18 @@ void plTerrainLayerPanel::FillDesc(plTerrainSidePanelDesc& out_desc, plTerrainSi
         s2.SetFormat("Paint {} (slot {})", info.m_sName, uiLayer);
       row.m_sTooltip = s2;
 
+      if (!info.m_sTexture.IsEmpty())
+      {
+        s1.SetFormat("Layers.OpenLayer_{}", uiLayer);
+        row.m_sOpenElement = s1;
+        s2.SetFormat("Open the texture asset of {}", info.m_sName);
+        row.m_sOpenTooltip = s2;
+      }
+      s1.SetFormat("Layers.DeleteLayer_{}", uiLayer);
+      row.m_sDeleteElement = s1;
+      s2.SetFormat(m_pContext->IsMaterialInProject() ? "Delete {}: its ground shows the base layer again (undo brings the paint back) and its slot is freed" : "Delete {} from the tiles: its ground shows the base layer again (undo brings it back)", info.m_sName);
+      row.m_sDeleteTooltip = s2;
+
       row.m_bLocked = m_pContext->IsLayerLocked(uiLayer);
       s1.SetFormat("Layers.Lock_{}", uiLayer);
       row.m_sLockElement = s1;
@@ -534,6 +584,16 @@ void plTerrainLayerPanel::FillDesc(plTerrainSidePanelDesc& out_desc, plTerrainSi
     out_desc.m_FooterRows.PushBack(layerRow(uiBase, 0, true));
 
     out_active = layerRow(s.m_PaintOp == plTerrainBrushOp::Erase ? uiBase : s.m_uiLayer, 0, false);
+
+    plTerrainSidePanelSetting& add = out_desc.m_Actions.ExpandAndGetRef();
+    add.m_sLabel = "+ Add layer";
+    add.m_sElement = "Layers.AddLayer";
+    add.m_sTooltip = m_pContext->IsMaterialInProject() ? "Pick a texture for a new layer in the next free slot"
+                                                       : "Pick a texture for a new layer. The terrain first gets a material of its own next to the scene; the package's stays as it is";
+    plTerrainSidePanelSetting& open = out_desc.m_Actions.ExpandAndGetRef();
+    open.m_sLabel = "Open material";
+    open.m_sElement = "Layers.OpenMaterial";
+    open.m_sTooltip = "Open the terrain material, with its texture arrays and layer slots";
     out_desc.m_sNote = "Click a row or press 1 to 8 to paint with it. A locked layer keeps its weight while you paint others.";
   }
 

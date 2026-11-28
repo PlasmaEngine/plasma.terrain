@@ -217,6 +217,49 @@ plUInt64 plTerrainMakeHole(plUInt64 uiPacked)
   return Pack(hole);
 }
 
+plUInt64 plTerrainReplaceLayer(plUInt64 uiPacked, plUInt8 uiFrom, plUInt8 uiTo)
+{
+  if (plTerrainTileData::IsHole(uiPacked) || uiFrom == uiTo)
+    return uiPacked;
+
+  Slots s = Unpack(uiPacked);
+
+  plUInt32 uiToSlot = 3;
+  for (plUInt32 i = 0; i < 3; ++i)
+    if (s.m_Index[i] == uiTo && s.m_Weight[i] > 0)
+      uiToSlot = i;
+
+  bool bChanged = false;
+  for (plUInt32 i = 0; i < 3; ++i)
+  {
+    if (s.m_Index[i] != uiFrom || s.m_Weight[i] == 0)
+      continue;
+
+    bChanged = true;
+    if (uiToSlot != 3)
+    {
+      // the slot of uiTo takes the weight; this one empties
+      s.m_Weight[uiToSlot] = static_cast<plUInt8>(plMath::Min<plUInt32>(255u, plUInt32(s.m_Weight[uiToSlot]) + s.m_Weight[i]));
+      s.m_Weight[i] = 0;
+    }
+    else
+    {
+      s.m_Index[i] = uiTo;
+      uiToSlot = i;
+    }
+  }
+
+  if (!bChanged)
+    return uiPacked;
+
+  // unused slots do not keep a stale index
+  for (plUInt32 i = 0; i < 3; ++i)
+    if (s.m_Weight[i] == 0)
+      s.m_Index[i] = s.m_Index[uiToSlot];
+
+  return Pack(s);
+}
+
 plUInt64 plTerrainFillHole(plUInt64 uiPacked, plUInt8 uiBaseLayer)
 {
   if (!plTerrainTileData::IsHole(uiPacked))

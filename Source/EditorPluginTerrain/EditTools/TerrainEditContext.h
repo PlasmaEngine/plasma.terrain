@@ -153,6 +153,33 @@ public:
   bool IsSidePanelCollapsed() const { return m_Settings.m_Tab == plTerrainEditTab::Sculpt ? m_Settings.m_bBrushPanelCollapsed : m_Settings.m_bLayerPanelCollapsed; }
   void SetSidePanelCollapsed(bool bCollapsed);
 
+  /// \name Layers and the terrain material
+  ///
+  /// The layers' textures live in the terrain material's texture arrays (base colour, normal). The package's default
+  /// material is read-only, so the first layer added to a terrain gives it a material and arrays of its own next to the
+  /// scene (<Scene>_Terrain/Terrain Layers*), which every tile then uses.
+  ///@{
+
+  /// The material the targets use (an asset GUID), and whether it belongs to the project (it can take new layers).
+  plString GetMaterial() const { return m_sLayerMaterial; }
+  bool IsMaterialInProject() const;
+
+  /// Gives every target tile another material, as one undo step.
+  plStatus SetMaterial(plStringView sMaterial);
+
+  /// Adds a layer from a 2D texture asset (its source image; a "<name>_normal" image next to it becomes its normal map)
+  /// in the next free slot, and makes it the layer Paint adds. Saves the material and its arrays.
+  plStatus AddLayer(const plUuid& textureAsset, plUInt8& out_uiLayer);
+
+  /// Deletes a layer: every target gives its weight to the base layer (one undo step), and the slot is freed in the
+  /// terrain's own material (not undoable; the package material is left as it is).
+  plStatus RemoveLayer(plUInt8 uiLayer);
+
+  /// Opens the material, or the texture asset a layer's image belongs to, in its own window.
+  plStatus OpenMaterial();
+  plStatus OpenLayerTexture(plUInt8 uiLayer);
+  ///@}
+
   /// \name Brushes
   ///
   /// The Sculpt tab's Brushes panel lists the built-in brushes (Raise to Erode) and then the project's Terrain Brush

@@ -4,6 +4,7 @@
 #include <EditorFramework/Actions/ProjectActions.h>
 #include <EditorPluginTerrain/Brushes/TerrainBrushAsset.h>
 #include <EditorPluginTerrain/Brushes/TerrainBrushPatterns.h>
+#include <TerrainPlugin/Editing/TerrainTileSet.h>
 #include <Foundation/Serialization/ReflectionSerializer.h>
 #include <GuiFoundation/Action/ActionMapManager.h>
 #include <GuiFoundation/Action/CommandHistoryActions.h>
@@ -55,43 +56,102 @@ plTerrainBrushAssetDocument::plTerrainBrushAssetDocument(plStringView sDocumentP
 
 void plTerrainBrushAssetDocument::DrawThumbnail(const plTerrainBrushPreset& preset, plImage& out_image)
 {
+  // what the brush does, shown on a small piece of ground: the brush applied a few times at its middle, hill-shaded
+  constexpr plUInt32 uiCells = 64;
+  constexpr float fRadius = 24.0f;
+  const plVec2 vCenter(uiCells * 0.5f, uiCells * 0.5f);
+
+  // the starting ground suits the brush: rough for Smooth, a cone for Erode, slopes for Flatten, flat for the rest
+  plTerrainTileData tile;
+  tile.Reset(uiCells);
+  const plTerrainBrushOp::Enum kind = preset.m_Kind;
+  for (plUInt32 y = 0; y <= uiCells; ++y)
+  {
+    for (plUInt32 x = 0; x <= uiCells; ++x)
+    {
+      const plVec2 v(static_cast<float>(x), static_cast<float>(y));
+      float h = 0.0f;
+      if (kind == plTerrainBrushOp::Smooth)
+        h = plTerrainNoise2D(v * 0.25f) * 2.5f;
+      else if (kind == plTerrainBrushOp::Erode)
+        h = plMath::Max(0.0f, 22.0f - (v - vCenter).GetLength() * 0.8f) + plTerrainNoise2D(v * 0.3f) * 0.6f;
+      else if (kind == plTerrainBrushOp::Flatten)
+        h = (v.x + v.y) * 0.12f;
+      tile.SetHeight(x, y, h);
+    }
+  }
+
+  plTerrainPattern pattern;
+  const bool bPattern = kind == plTerrainBrushOp::Pattern || ((kind == plTerrainBrushOp::Paint || kind == plTerrainBrushOp::Erase) && preset.m_bPaintThroughPattern);
+  if (bPattern)
+    plTerrainBuildPattern(preset, pattern);
+
+  plTerrainBrushPreset shown = preset;
+  shown.m_fRadius = fRadius;
+  shown.m_fStrength = 1.0f;
+  if (kind == plTerrainBrushOp::Pattern)
+  {
+    shown.m_Kind = plTerrainBrushOp::Pattern;
+    shown.m_fPatternAmount = 4.0f;
+    if (shown.m_bPatternTile)
+      shown.m_fPatternScale = 12.0f;
+  }
+  else if (kind == plTerrainBrushOp::Paint || kind == plTerrainBrushOp::Erase)
+  {
+    // paint shows as a raised mask, so its pattern and falloff read like the sculpt brushes'
+    shown.m_Kind = bPattern ? plTerrainBrushOp::Pattern : plTerrainBrushOp::Raise;
+    shown.m_fPatternAmount = 4.0f;
+  }
+
+  const plUInt32 uiDabs = kind == plTerrainBrushOp::Erode ? 6 : (kind == plTerrainBrushOp::Smooth ? 12 : 4);
+  const plTerrainTileData base = tile;
+  for (plUInt32 d = 0; d < uiDabs; ++d)
+  {
+    plTerrainBrushStamp stamp = shown.MakeStamp(vCenter, &pattern);
+    stamp.m_fTargetHeight = 4.0f;
+    stamp.m_Erosion.m_uiSeed = d + 1;
+    if (kind == plTerrainBrushOp::Erode)
+    {
+      plTerrainTileSet set;
+      plTerrainTileSet::Tile one;
+      one.m_pData = &tile;
+      set.AddTile(one);
+      plDynamicArray<plTerrainDirtyRect> dirty;
+      set.ApplyStamp(stamp, dirty);
+    }
+    else
+    {
+      plTerrainApplyStamp(tile, plVec2::MakeZero(), 1.0f, stamp, {}, &base);
+    }
+  }
+
   plImageHeader header;
   header.SetImageFormat(plImageFormat::R8G8B8A8_UNORM_SRGB);
   header.SetWidth(plThumbnailSize);
   header.SetHeight(plThumbnailSize);
   out_image.ResetAndAlloc(header);
 
-  const bool bPattern = preset.m_Kind == plTerrainBrushOp::Pattern || ((preset.m_Kind == plTerrainBrushOp::Paint || preset.m_Kind == plTerrainBrushOp::Erase) && preset.m_bPaintThroughPattern);
-  plTerrainPattern pattern;
-  if (bPattern)
-    plTerrainBuildPattern(preset, pattern);
-
-  // the brush as a disc: its falloff, and the pattern inside it
-  const plColor tint = KindColor(preset.m_Kind);
-  const plTerrainPatternMapping mapping = preset.GetPatternMapping();
-  const float fHalf = plThumbnailSize * 0.5f;
-  constexpr float fRadius = 1.0f;
-  for (plUInt32 y = 0; y < plThumbnailSize; ++y)
+  // light from the top left; the brush's colour where the ground changed, grey where it did not
+  const plColor tint = KindColor(kind);
+  const plColor ground(0.55f, 0.55f, 0.57f);
+  const plVec3 vLight = plVec3(-0.5f, -0.6f, 0.62f).GetNormalized();
+  const float fScale = static_cast<float>(uiCells) / plThumbnailSize;
+  for (plUInt32 py = 0; py < plThumbnailSize; ++py)
   {
-    for (plUInt32 x = 0; x < plThumbnailSize; ++x)
+    for (plUInt32 px = 0; px < plThumbnailSize; ++px)
     {
-      const plVec2 vPos((x + 0.5f - fHalf) / fHalf, (y + 0.5f - fHalf) / fHalf);
-      const float fWeight = plTerrainBrushWeight(vPos.GetLength(), fRadius * 0.96f, preset.m_fSoftness);
+      const plUInt32 x = plMath::Min(static_cast<plUInt32>(px * fScale), uiCells - 1);
+      const plUInt32 y = plMath::Min(static_cast<plUInt32>(py * fScale), uiCells - 1);
+      const float dx = tile.GetHeight(x + 1, y) - tile.GetHeight(x, y);
+      const float dy = tile.GetHeight(x, y + 1) - tile.GetHeight(x, y);
+      const plVec3 vNormal = plVec3(-dx, -dy, 1.0f).GetNormalized();
+      const float fLight = plMath::Clamp(0.35f + 0.85f * vNormal.Dot(vLight), 0.1f, 1.2f);
 
-      float fValue = fWeight;
-      if (bPattern)
-      {
-        // Tile patterns show four repeats across the disc
-        plTerrainPatternMapping shown = mapping;
-        if (shown.m_bTile)
-          shown.m_fScale = 0.5f;
-        fValue = (0.25f + 0.75f * shown.Evaluate(pattern, vPos, plVec2::MakeZero(), fRadius)) * plMath::Max(fWeight, 0.15f * (vPos.GetLength() < 0.96f));
-      }
+      const float fChange = plMath::Min(1.0f, plMath::Abs(tile.GetHeight(x, y) - base.GetHeight(x, y)) * 1.5f);
+      const plColor surface = plMath::Lerp(ground, tint, 0.35f + 0.65f * fChange) * fLight;
 
-      const plColor background(0.09f, 0.095f, 0.1f);
-      const plColor color = plMath::Lerp(background, tint, plMath::Clamp(fValue, 0.0f, 1.0f));
-      plUInt8* pPixel = out_image.GetPixelPointer<plUInt8>(0, 0, 0, x, y);
-      const plColorGammaUB gamma = color;
+      plUInt8* pPixel = out_image.GetPixelPointer<plUInt8>(0, 0, 0, px, py);
+      const plColorGammaUB gamma = surface;
       pPixel[0] = gamma.r;
       pPixel[1] = gamma.g;
       pPixel[2] = gamma.b;
