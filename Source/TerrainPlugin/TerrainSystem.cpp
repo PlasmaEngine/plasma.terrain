@@ -44,12 +44,14 @@ PL_BEGIN_SUBSYSTEM_DECLARATION(TerrainPlugin, TerrainPublish)
 
   ON_HIGHLEVELSYSTEMS_STARTUP
   {
+    plRenderWorld::GetRenderEvent().AddEventHandler(&plTerrainSystem::OnRenderEvent);
     plRenderWorld::GetFrameBindingEvent().AddEventHandler(&plTerrainSystem::OnFrameBindingEvent);
   }
 
   ON_HIGHLEVELSYSTEMS_SHUTDOWN
   {
     plRenderWorld::GetFrameBindingEvent().RemoveEventHandler(&plTerrainSystem::OnFrameBindingEvent);
+    plRenderWorld::GetRenderEvent().RemoveEventHandler(&plTerrainSystem::OnRenderEvent);
     plTerrainSystem::OnPluginShutdown();
   }
 PL_END_SUBSYSTEM_DECLARATION;
@@ -59,14 +61,36 @@ plDeque<plTerrainSystem*> plTerrainSystem::s_TerrainSystems;
 
 namespace
 {
-  /// A one-row table that reads as "no heightfields", bound for worlds without terrain.
+  /// Guards s_TerrainSystems. Worlds create and destroy their terrain system during the world update, which runs on
+  /// the update task while the main thread renders (pipelined rendering); BeginRender walks the list on the main thread.
+  plMutex s_TerrainSystemsMutex;
+
+  /// What OnFrameBindingEvent binds for one world: the handles a terrain system published at BeginRender.
+  struct plTerrainFrameBindings
+  {
+    plUInt32 m_uiWorldIndex = 0;
+    plGALTextureHandle m_hTable;
+    plGALTextureHandle m_hAtlas;
+    plGALTextureHandle m_hLayerTable;
+    plGALTextureHandle m_hLayerBase;
+    plGALTextureHandle m_hLayerNormal;
+    plGALTextureHandle m_hLayerORM;
+  };
+
+  /// Written at BeginRender on the main thread, read by the recording threads; guarded by s_FrameBindingsMutex so a
+  /// recording that straddles into the next frame never reads it half written.
+  plMutex s_FrameBindingsMutex;
+  plHybridArray<plTerrainFrameBindings, 4> s_FrameBindings;
+
+  /// A one-row table that reads as "no heightfields", bound for worlds without terrain. Created on the main thread at
+  /// BeginRender; the recording threads only read the handle (under s_FrameBindingsMutex).
   plGALTextureHandle s_hEmptyTerrainTable;
 
   constexpr const char* s_szTerrainBindings[] = {"TerrainTable", "TerrainAtlas", "TerrainLayerTable", "TerrainLayerBase", "TerrainLayerNormal", "TerrainLayerORM"};
 
   plGALTextureHandle GetEmptyTerrainTable()
   {
-    if (s_hEmptyTerrainTable.IsInvalidated())
+    if (s_hEmptyTerrainTable.IsInvalidated() && plGALDevice::HasDefaultDevice())
     {
       plVec4 texels[TERRAIN_TABLE_ROWS];
       plMemoryUtils::ZeroFill(texels, TERRAIN_TABLE_ROWS);
@@ -83,7 +107,10 @@ namespace
       initialData.m_uiRowPitch = sizeof(texels);
       initialData.m_uiSlicePitch = sizeof(texels);
 
-      s_hEmptyTerrainTable = plGALDevice::GetDefaultDevice()->CreateTexture(desc, plArrayPtr<plGALSystemMemoryDescription>(&initialData, 1));
+      const plGALTextureHandle hTable = plGALDevice::GetDefaultDevice()->CreateTexture(desc, plArrayPtr<plGALSystemMemoryDescription>(&initialData, 1));
+
+      PL_LOCK(s_FrameBindingsMutex);
+      s_hEmptyTerrainTable = hTable;
     }
 
     return s_hEmptyTerrainTable;
@@ -112,25 +139,29 @@ void plTerrainSystem::Initialize()
   m_hVoxelCleanupShader = plResourceManager::LoadResource<plShaderResource>("Shaders/Terrain/Generation/VoxelCleanupCS.plShader");
   m_hVoxelFillDrawArgsShader = plResourceManager::LoadResource<plShaderResource>("Shaders/Terrain/Generation/VoxelFillDrawArgsCS.plShader");
 
-  if (s_TerrainSystems.IsEmpty())
-  {
-    plRenderWorld::GetRenderEvent().AddEventHandler(OnRenderEvent);
-  }
-
+  PL_LOCK(s_TerrainSystemsMutex);
   s_TerrainSystems.PushBack(this);
 }
 
 void plTerrainSystem::Deinitialize()
 {
-  FrameCleanup();
-
-  s_TerrainSystems.RemoveAndSwap(this);
-
-  if (s_TerrainSystems.IsEmpty())
+  // out of the list first: once removed, BeginRender no longer updates or publishes this system
   {
-    plRenderWorld::GetRenderEvent().RemoveEventHandler(OnRenderEvent);
+    PL_LOCK(s_TerrainSystemsMutex);
+    s_TerrainSystems.RemoveAndSwap(this);
   }
 
+  // and out of the bindings, before its textures go
+  {
+    PL_LOCK(s_FrameBindingsMutex);
+    for (plUInt32 i = s_FrameBindings.GetCount(); i-- > 0;)
+    {
+      if (s_FrameBindings[i].m_uiWorldIndex == GetWorld()->GetIndex())
+        s_FrameBindings.RemoveAtAndSwap(i);
+    }
+  }
+
+  FrameCleanup();
   DestroyPublishedResources();
 
   plGALDevice* pDevice = plGALDevice::GetDefaultDevice();
@@ -332,18 +363,32 @@ void plTerrainSystem::OnFrameBindingEvent(const plRenderWorldFrameBindingEvent& 
   if (pContext == nullptr)
     return;
 
-  for (const plTerrainSystem* pSystem : s_TerrainSystems)
+  plTerrainFrameBindings bindings;
+  bool bFound = false;
+  plGALTextureHandle hEmptyTable;
   {
-    // PublishTerrain uploads the table in the same BeginRender that creates it, so a valid table has content.
-    if (pSystem->GetWorld()->GetIndex() != e.m_uiWorldIndex || pSystem->m_hPublishedTable.IsInvalidated())
-      continue;
+    PL_LOCK(s_FrameBindingsMutex);
+    for (const plTerrainFrameBindings& entry : s_FrameBindings)
+    {
+      if (entry.m_uiWorldIndex == e.m_uiWorldIndex)
+      {
+        bindings = entry;
+        bFound = true;
+        break;
+      }
+    }
+    hEmptyTable = s_hEmptyTerrainTable;
+  }
 
-    pContext->SetFrameTexture("TerrainTable", pSystem->m_hPublishedTable);
-    pContext->SetFrameTexture("TerrainAtlas", pSystem->m_hPublishedAtlas);
-    pContext->SetFrameTexture("TerrainLayerTable", pSystem->m_hPublishedLayerTable);
-    pContext->SetFrameTexture("TerrainLayerBase", pSystem->m_hPublishedLayerBase);
-    pContext->SetFrameTexture("TerrainLayerNormal", pSystem->m_hPublishedLayerNormal);
-    pContext->SetFrameTexture("TerrainLayerORM", pSystem->m_hPublishedLayerORM);
+  // PublishTerrain uploads the table in the same BeginRender that creates it, so a recorded table has content.
+  if (bFound)
+  {
+    pContext->SetFrameTexture("TerrainTable", bindings.m_hTable);
+    pContext->SetFrameTexture("TerrainAtlas", bindings.m_hAtlas);
+    pContext->SetFrameTexture("TerrainLayerTable", bindings.m_hLayerTable);
+    pContext->SetFrameTexture("TerrainLayerBase", bindings.m_hLayerBase);
+    pContext->SetFrameTexture("TerrainLayerNormal", bindings.m_hLayerNormal);
+    pContext->SetFrameTexture("TerrainLayerORM", bindings.m_hLayerORM);
     return;
   }
 
@@ -351,11 +396,14 @@ void plTerrainSystem::OnFrameBindingEvent(const plRenderWorldFrameBindingEvent& 
   for (const char* szName : s_szTerrainBindings)
     pContext->SetFrameTexture(plTempHashedString(plStringView(szName)), plGALTextureHandle());
 
-  pContext->SetFrameTexture("TerrainTable", GetEmptyTerrainTable());
+  pContext->SetFrameTexture("TerrainTable", hEmptyTable);
 }
 
 void plTerrainSystem::OnPluginShutdown()
 {
+  PL_LOCK(s_FrameBindingsMutex);
+  s_FrameBindings.Clear();
+
   if (!s_hEmptyTerrainTable.IsInvalidated())
   {
     if (plGALDevice* pDevice = plGALDevice::GetDefaultDevice())
@@ -909,11 +957,39 @@ void plTerrainSystem::OnRenderEvent(const plRenderWorldRenderEvent& e)
   if (e.m_Type != plRenderWorldRenderEvent::Type::BeginRender)
     return;
 
-  for (auto* pTerrain : s_TerrainSystems)
-  {
-    pTerrain->UpdateTerrain();
-    pTerrain->PublishTerrain();
-  }
+  // the lock is held through the updates: a world update on the update task cannot remove a system while it is published
+  plHybridArray<plTerrainFrameBindings, 4> bindings;
+  ForEachTerrainSystem([&](plTerrainSystem& ref_terrain)
+    {
+      ref_terrain.UpdateTerrain();
+      ref_terrain.PublishTerrain();
+
+      if (ref_terrain.m_hPublishedTable.IsInvalidated())
+        return;
+
+      plTerrainFrameBindings& entry = bindings.ExpandAndGetRef();
+      entry.m_uiWorldIndex = ref_terrain.GetWorld()->GetIndex();
+      entry.m_hTable = ref_terrain.m_hPublishedTable;
+      entry.m_hAtlas = ref_terrain.m_hPublishedAtlas;
+      entry.m_hLayerTable = ref_terrain.m_hPublishedLayerTable;
+      entry.m_hLayerBase = ref_terrain.m_hPublishedLayerBase;
+      entry.m_hLayerNormal = ref_terrain.m_hPublishedLayerNormal;
+      entry.m_hLayerORM = ref_terrain.m_hPublishedLayerORM;
+    });
+
+  // GAL resources are created here on the main thread, not lazily on a recording thread
+  GetEmptyTerrainTable();
+
+  PL_LOCK(s_FrameBindingsMutex);
+  s_FrameBindings = bindings;
+}
+
+void plTerrainSystem::ForEachTerrainSystem(const plDelegate<void(plTerrainSystem&)>& func)
+{
+  PL_LOCK(s_TerrainSystemsMutex);
+
+  for (plTerrainSystem* pTerrain : s_TerrainSystems)
+    func(*pTerrain);
 }
 
 void plTerrainSystem::UpdateTerrain()
