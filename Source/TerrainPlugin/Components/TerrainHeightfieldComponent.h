@@ -7,6 +7,7 @@
 #include <RendererCore/Components/RenderComponent.h>
 #include <RendererCore/Pipeline/RenderData.h>
 #include <TerrainPlugin/TerrainPluginDLL.h>
+#include <TerrainPlugin/Editing/TerrainTileEdit.h>
 #include <TerrainPlugin/TerrainSystem.h>
 
 struct plMsgExtractRenderData;
@@ -116,6 +117,22 @@ public:
   /// Called by the component manager each frame to check for ready readback data and update the physics collider.
   void UpdateCollider();
 
+  /// \name Editor tools
+  ///
+  /// While a terrain tool edits the patch, it shows its edits before it writes the images: the patch bakes from an
+  /// in-memory source (plTerrainSystem::SetSourceOverride()) until ClearEditorSource(). Image reloads keep it: the tool
+  /// writes the tile's files while it keeps editing, so its source can be newer than any file.
+  ///@{
+
+  /// Writes the region into the patch's in-memory source (starting from what the patch bakes from) and re-bakes it.
+  /// Ignored while the component is not active or when the region has another resolution.
+  void ApplyEditorRegion(const plTerrainTileRegion& region);
+
+  /// The patch bakes from its images again.
+  void ClearEditorSource();
+
+  ///@}
+
 private:
   void DestroyColliderObject();
 
@@ -138,4 +155,5 @@ private:
   float m_fHeightScale = 32.0f;
   plImageDataResourceHandle m_hLayerImage;
   bool m_bHeightImageDirty = false; ///< Set when the image resource reloads; cleared after marking the heightfield dirty.
+  bool m_bEditorSource = false;     ///< A terrain tool set the source (ApplyEditorRegion()); image reloads keep it.
 };

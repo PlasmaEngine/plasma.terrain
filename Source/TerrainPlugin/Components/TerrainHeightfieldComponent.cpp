@@ -67,6 +67,7 @@ void plTerrainHeightfieldComponent::SetResolution(plEnum<plTerrainResolution> eR
         pSystem->RemoveHeightfield(m_uiHeightfieldIndex);
 
         m_uiHeightfieldIndex = pSystem->CreateHeightfield((plUInt32)eResolution.GetValue());
+        m_bEditorSource = false; // a new patch bakes from its images
         pSystem->ModifyHeightfield(m_uiHeightfieldIndex).m_uiDefaultMaterialIndex = m_uiMaterialIndex;
 
         auto& data = pSystem->ModifyHeightfield(m_uiHeightfieldIndex);
@@ -257,6 +258,7 @@ void plTerrainHeightfieldComponent::OnActivated()
   auto* pSystem = GetWorld()->GetOrCreateModule<plTerrainSystem>();
 
   m_uiHeightfieldIndex = pSystem->CreateHeightfield((plUInt32)m_eResolution.GetValue());
+  m_bEditorSource = false; // a new patch bakes from its images
 
   auto& data = pSystem->ModifyHeightfield(m_uiHeightfieldIndex);
   data.m_uiDefaultMaterialIndex = m_uiMaterialIndex;
@@ -371,6 +373,34 @@ void plTerrainHeightfieldComponent::SetMaterialIndex(plUInt8 uiIndex)
     auto* pSystem = GetWorld()->GetOrCreateModule<plTerrainSystem>();
     pSystem->ModifyHeightfield(m_uiHeightfieldIndex).m_uiDefaultMaterialIndex = uiIndex;
   }
+}
+
+void plTerrainHeightfieldComponent::ApplyEditorRegion(const plTerrainTileRegion& region)
+{
+  if (m_uiHeightfieldIndex == plInvalidIndex || region.GetCellsPerSide() != static_cast<plUInt32>(m_eResolution.GetValue()))
+    return;
+
+  auto* pSystem = GetWorld()->GetOrCreateModule<plTerrainSystem>();
+  plTerrainTileData& source = pSystem->ModifySourceOverride(m_uiHeightfieldIndex);
+  if (region.Apply(source).Failed())
+    plLog::Warning("Terrain edit preview does not match the heightfield '{}'", GetOwner()->GetName());
+
+  m_bEditorSource = true;
+}
+
+void plTerrainHeightfieldComponent::ClearEditorSource()
+{
+  m_bEditorSource = false;
+
+  if (m_uiHeightfieldIndex == plInvalidIndex)
+    return;
+
+  auto* pSystem = GetWorld()->GetOrCreateModule<plTerrainSystem>();
+  if (!pSystem->HasSourceOverride(m_uiHeightfieldIndex))
+    return;
+
+  // marks the patch dirty, so it reads its images and re-bakes
+  pSystem->ClearSourceOverride(m_uiHeightfieldIndex);
 }
 
 plUInt32 plTerrainHeightfieldComponent::Surfaces_GetCount() const
@@ -557,9 +587,11 @@ void plTerrainPatchComponentManager::Update(const plWorldModule::UpdateContext& 
     {
       if (pComp->m_bHeightImageDirty && pComp->m_uiHeightfieldIndex != plInvalidIndex)
       {
-        if (auto* pSystem = GetWorld()->GetModule<plTerrainSystem>())
+        // a terrain tool's source stays while the tool edits the tile: it holds edits newer than any file, and the tool
+        // writes the tile's files (which reload here) while the user keeps editing
+        auto* pSystem = GetWorld()->GetModule<plTerrainSystem>();
+        if (pSystem != nullptr && !pComp->m_bEditorSource)
         {
-          // an editor's override showed edits until their images were written; the reloaded images hold them now
           pSystem->ClearSourceOverride(pComp->m_uiHeightfieldIndex);
           pSystem->ModifyHeightfield(pComp->m_uiHeightfieldIndex); // marks patch dirty for rebake
         }

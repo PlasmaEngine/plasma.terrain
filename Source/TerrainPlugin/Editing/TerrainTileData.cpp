@@ -1,6 +1,10 @@
 #include <TerrainPlugin/TerrainPluginPCH.h>
 
+#include <Foundation/Utilities/AssetFileHeader.h>
 #include <Foundation/Algorithm/HashingUtils.h>
+#include <Foundation/IO/MemoryStream.h>
+#include <Foundation/IO/OSFile.h>
+#include <Texture/Image/Formats/ImageFileFormat.h>
 #include <TerrainPlugin/Editing/TerrainTileData.h>
 #include <Texture/Image/Image.h>
 #include <Texture/Image/ImageUtils.h>
@@ -155,6 +159,49 @@ void plTerrainTileData::GetTexelCenteredRect(plUInt32 uiCellsPerSide, plVec2& ou
   const float fTexels = static_cast<float>(uiCellsPerSide + 1);
   out_vOffset = plVec2(0.5f / fTexels);
   out_vSize = plVec2(static_cast<float>(uiCellsPerSide) / fTexels);
+}
+
+plResult plTerrainTileData::LoadImageFile(plStringView sFile, plImage& out_image)
+{
+  out_image.Clear();
+
+  plStringBuilder sPath = sFile;
+  if (sPath.HasExtension("plBinImageData"))
+  {
+    plOSFile file;
+    PL_SUCCEED_OR_RETURN(file.Open(sPath, plFileOpenMode::Read));
+
+    plDynamicArray<plUInt8> content;
+    content.SetCountUninitialized(static_cast<plUInt32>(file.GetFileSize()));
+    if (file.Read(content.GetData(), content.GetCount()) != content.GetCount())
+      return PL_FAILURE;
+
+    plRawMemoryStreamReader reader(content.GetData(), content.GetCount());
+
+    plAssetFileHeader header;
+    PL_SUCCEED_OR_RETURN(header.Read(reader));
+
+    // the layout plImageDataResource reads: version 1, then 1 for PNG or 2 for DDS
+    plUInt8 uiVersion = 0;
+    plUInt8 uiFormat = 0;
+    reader >> uiVersion;
+    reader >> uiFormat;
+    if (uiVersion != 1 || (uiFormat != 1 && uiFormat != 2))
+      return PL_FAILURE;
+
+    const char* szFormat = uiFormat == 2 ? "dds" : "png";
+    plImageFileFormat* pFormat = plImageFileFormat::GetReaderFormat(szFormat);
+    if (pFormat == nullptr)
+      return PL_FAILURE;
+
+    PL_SUCCEED_OR_RETURN(pFormat->ReadImage(reader, out_image, szFormat));
+  }
+  else
+  {
+    PL_SUCCEED_OR_RETURN(out_image.LoadFrom(sPath));
+  }
+
+  return out_image.Convert(plImageFormat::R32G32B32A32_FLOAT);
 }
 
 void plTerrainBuildStoredSource(const plTerrainTileNeighbours& neighbours, plArrayPtr<float> out_heights, plArrayPtr<plUInt64> out_mask)

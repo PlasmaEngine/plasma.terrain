@@ -352,26 +352,72 @@ void GetLayerData(uint matIdx, out int2 ref_texIndices, out float ref_fScale)
   }
 }
 
-void InsertTopMaterial(uint matIdx, float weight, inout uint3 outMatIndices, inout float3 outWeights)
+// The blend of the painted layers. plTerrainBlendMask() (TerrainPlugin/Editing/TerrainMaskBlend.cpp) is the same
+// arithmetic on the CPU, which the TerrainTest suite checks; change both together.
+
+/// Of a cell's vertices, how far the lookup is warped by world-space noise, in cells. Breaks the vertex lattice up.
+static const float TERRAIN_BLEND_WARP = 0.35;
+/// The warp noise's frequency in world units (features about 2 m across).
+static const float TERRAIN_BLEND_WARP_FREQUENCY = 0.6;
+/// How far a layer's relief (its displacement texture, or noise without one) lifts its weight in the height blend.
+static const float TERRAIN_BLEND_HEIGHT = 0.5;
+/// Within this much of the highest lifted layer, layers still mix; below it they are hidden.
+static const float TERRAIN_BLEND_DEPTH = 0.25;
+
+float TerrainBlendHash(float2 p)
+{
+  return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
+}
+
+/// Value noise in [0, 1] with a quintic curve, so it has no creases of its own.
+float TerrainBlendNoise(float2 p)
+{
+  const float2 i = floor(p);
+  const float2 f = p - i;
+  const float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  const float a = TerrainBlendHash(i);
+  const float b = TerrainBlendHash(i + float2(1.0, 0.0));
+  const float c = TerrainBlendHash(i + float2(0.0, 1.0));
+  const float d = TerrainBlendHash(i + float2(1.0, 1.0));
+  return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+/// Keeps the four strongest candidates, strongest first.
+void InsertTopMaterial(uint matIdx, float weight, inout uint4 outMatIndices, inout float4 outWeights)
 {
   if (weight <= 0.0)
     return;
 
   if (weight > outWeights.x)
   {
-    outWeights.z = outWeights.y; outMatIndices.z = outMatIndices.y;
-    outWeights.y = outWeights.x; outMatIndices.y = outMatIndices.x;
-    outWeights.x = weight;       outMatIndices.x = matIdx;
+    outWeights.yzw = outWeights.xyz; outMatIndices.yzw = outMatIndices.xyz;
+    outWeights.x = weight;           outMatIndices.x = matIdx;
   }
   else if (weight > outWeights.y)
   {
-    outWeights.z = outWeights.y; outMatIndices.z = outMatIndices.y;
-    outWeights.y = weight;       outMatIndices.y = matIdx;
+    outWeights.zw = outWeights.yz;   outMatIndices.zw = outMatIndices.yz;
+    outWeights.y = weight;           outMatIndices.y = matIdx;
   }
   else if (weight > outWeights.z)
   {
-    outWeights.z = weight;       outMatIndices.z = matIdx;
+    outWeights.w = outWeights.z;     outMatIndices.w = outMatIndices.z;
+    outWeights.z = weight;           outMatIndices.z = matIdx;
   }
+  else if (weight > outWeights.w)
+  {
+    outWeights.w = weight;           outMatIndices.w = matIdx;
+  }
+}
+
+/// The relief a layer lifts its weight by in the height blend, 0 to 1: its displacement texture seen from above, or
+/// world-space noise of its own when the material has no displacement textures.
+float GetLayerBlendHeight(uint matIdx, int2 texIndices, float scale)
+{
+  const float3 worldPos = G.Input.WorldPosition;
+  if (GetMaterialData(UseDisplacementTexture))
+    return SampleArray(LayerDisplacementTexture, LayerDisplacementTexture_AutoSampler, float3(worldPos.xy * scale, (float)texIndices.x), false).r;
+
+  return TerrainBlendNoise(worldPos.xy * 1.3 + float2(matIdx * 17.0, matIdx * 5.0));
 }
 
 /// Bilinearly filters decoded material weights by material id. Slot-wise interpolation is invalid
@@ -383,10 +429,20 @@ void SampleTerrainMask(out uint2 texIndices1, out uint2 texIndices2, out uint2 t
   const uint vertexIdxPitch = GET_PUSH_CONSTANT(HeightfieldRenderConstants, VertexIdxPitch);
 
   const float fCellsPerSide = float(cellsPerSide);
-  const float2 gridPos = saturate(G.Input.TexCoord0.xy) * fCellsPerSide;
+  float2 gridPos = saturate(G.Input.TexCoord0.xy) * fCellsPerSide;
+
+  // world-space noise moves the lookup up to a third of a cell, so edges stop following the vertex grid; it fades out
+  // within a cell of the tile's border, where the neighbouring tile has to read the same edge vertices
+  const float2 worldXY = G.Input.WorldPosition.xy * TERRAIN_BLEND_WARP_FREQUENCY;
+  const float2 warp = float2(TerrainBlendNoise(worldXY), TerrainBlendNoise(worldXY + float2(17.0, 9.0))) - 0.5;
+  const float fBorder = saturate(min(min(gridPos.x, fCellsPerSide - gridPos.x), min(gridPos.y, fCellsPerSide - gridPos.y)));
+  gridPos = clamp(gridPos + warp * (2.0 * TERRAIN_BLEND_WARP * fBorder), 0.0, fCellsPerSide);
+
   const uint2 p0 = min((uint2)floor(gridPos), uint2(cellsPerSide, cellsPerSide));
   const uint2 p1 = min(p0 + uint2(1, 1), uint2(cellsPerSide, cellsPerSide));
-  const float2 f = frac(gridPos);
+  // quintic between vertices: no crease where one cell meets the next
+  const float2 fl = frac(gridPos);
+  const float2 f = fl * fl * fl * (fl * (fl * 6.0 - 15.0) + 10.0);
 
   uint ids[MAX_MASK_CANDIDATES];
   float weights[MAX_MASK_CANDIDATES];
@@ -402,16 +458,21 @@ void SampleTerrainMask(out uint2 texIndices1, out uint2 texIndices2, out uint2 t
   AccumulateMaskWeights(TerrainMask[firstVertexIdx + p1.y * vertexIdxPitch + p0.x], (1.0 - f.x) *        f.y,  ids, weights, count);
   AccumulateMaskWeights(TerrainMask[firstVertexIdx + p1.y * vertexIdxPitch + p1.x],        f.x  *        f.y,  ids, weights, count);
 
-  uint3 matIndices = uint3(0, 0, 0);
-  matWeights = float3(0.0, 0.0, 0.0);
+  uint4 matIndices4 = uint4(0, 0, 0, 0);
+  float4 weights4 = float4(0.0, 0.0, 0.0, 0.0);
 
   [unroll] for (uint c = 0u; c < MAX_MASK_CANDIDATES; ++c)
   {
     if (c < count)
-      InsertTopMaterial(ids[c], weights[c], matIndices, matWeights);
+      InsertTopMaterial(ids[c], weights[c], matIndices4, weights4);
   }
 
-  const float totalW = matWeights.x + matWeights.y + matWeights.z;
+  // Three layers are shaded. Taking the fourth's weight off the other three means a layer enters or leaves the three
+  // at zero weight, never at full: no edge where four layers meet.
+  const uint3 matIndices = matIndices4.xyz;
+  matWeights = max(weights4.xyz - weights4.w, 0.0);
+
+  float totalW = matWeights.x + matWeights.y + matWeights.z;
   if (totalW > 0.001)
     matWeights /= totalW;
   else
@@ -424,14 +485,29 @@ void SampleTerrainMask(out uint2 texIndices1, out uint2 texIndices2, out uint2 t
   GetLayerData(matIndices.x, layerTexIndices, layerScale);
   texIndices1 = layerTexIndices;
   scales.x = textureScale * layerScale;
+  const float h1 = GetLayerBlendHeight(matIndices.x, texIndices1, scales.x);
 
   GetLayerData(matIndices.y, layerTexIndices, layerScale);
   texIndices2 = layerTexIndices;
   scales.y = textureScale * layerScale;
+  const float h2 = GetLayerBlendHeight(matIndices.y, texIndices2, scales.y);
 
   GetLayerData(matIndices.z, layerTexIndices, layerScale);
   texIndices3 = layerTexIndices;
   scales.z = textureScale * layerScale;
+  const float h3 = GetLayerBlendHeight(matIndices.z, texIndices3, scales.z);
+
+  // height blend: each layer is lifted by its relief and the highest wins within TERRAIN_BLEND_DEPTH, so edges take the
+  // shape of stones and cracks; a layer's own weight still fades it in from zero, so nothing pops
+  if (matWeights.y > 0.0)
+  {
+    const float3 lifted = matWeights + float3(h1, h2, h3) * TERRAIN_BLEND_HEIGHT;
+    const float fThreshold = max(lifted.x, max(lifted.y, lifted.z)) - TERRAIN_BLEND_DEPTH;
+    const float3 blended = max(lifted - fThreshold, 0.0) * saturate(matWeights * 8.0);
+    totalW = blended.x + blended.y + blended.z;
+    if (totalW > 0.0001)
+      matWeights = blended / totalW;
+  }
 }
 
 float SampleTerrainDisplacement(float3 worldPos)

@@ -96,6 +96,10 @@ public:
   /// vertex. This is the rectangle WriteHeights() and WriteLayers() images are read with.
   static void GetTexelCenteredRect(plUInt32 uiCellsPerSide, plVec2& out_vOffset, plVec2& out_vSize);
 
+  /// Reads an image as plImageDataResource holds it (RGBA float), for ReadHeights() and ReadLayers(): a transformed
+  /// image data asset (.plBinImageData) or a plain image file.
+  static plResult LoadImageFile(plStringView sFile, plImage& out_image);
+
   ///@}
 
 private:

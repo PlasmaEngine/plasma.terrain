@@ -9,6 +9,8 @@ public class PlasmaTerrainWorkspace : WorkspaceRules
     {
         TargetNames.Add("TerrainPlugin");
         TargetNames.Add("EditorPluginTerrain");
+        TargetNames.Add("EnginePluginTerrain");
+        TargetNames.Add("EditorPluginTerrainMcp");
         TargetNames.Add("TerrainTest");
     }
 }

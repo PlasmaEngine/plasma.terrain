@@ -13,6 +13,8 @@ PL_BEGIN_STATIC_REFLECTED_ENUM(plTerrainBrushOp, 1)
   PL_ENUM_CONSTANT(plTerrainBrushOp::Erase),
   PL_ENUM_CONSTANT(plTerrainBrushOp::Hole),
   PL_ENUM_CONSTANT(plTerrainBrushOp::FillHole),
+  PL_ENUM_CONSTANT(plTerrainBrushOp::Pattern),
+  PL_ENUM_CONSTANT(plTerrainBrushOp::Erode),
 PL_END_STATIC_REFLECTED_ENUM;
 // clang-format on
 
@@ -51,6 +53,20 @@ namespace
   }
 
   plUInt64 Pack(const Slots& s) { return plTerrainTileData::PackLayers(s.m_Index, s.m_Weight); }
+
+  /// A layer's share of packed layers, 0 to 1.
+  float PackedLayerShare(plUInt64 uiPacked, plUInt8 uiLayer)
+  {
+    const Slots s = Unpack(uiPacked);
+    plUInt32 uiWeight = 0, uiTotal = 0;
+    for (plUInt32 i = 0; i < 3; ++i)
+    {
+      uiTotal += s.m_Weight[i];
+      if (s.m_Index[i] == uiLayer)
+        uiWeight += s.m_Weight[i];
+    }
+    return uiTotal > 0 ? static_cast<float>(uiWeight) / uiTotal : 0.0f;
+  }
 
   /// Sorts the slots by weight, strongest first.
   void SortSlots(Slots& s)
@@ -101,14 +117,21 @@ void plTerrainDirtyRect::Add(const plTerrainDirtyRect& other)
   Add(other.m_uiMaxX, other.m_uiMaxY);
 }
 
-plUInt64 plTerrainAddLayer(plUInt64 uiPacked, plUInt8 uiLayer, float fAmount)
+plUInt64 plTerrainAddLayer(plUInt64 uiPacked, plUInt8 uiLayer, float fAmount, plUInt32 uiLockedLayers)
 {
   if (plTerrainTileData::IsHole(uiPacked) || fAmount <= 0.0f)
     return uiPacked;
 
   Slots s = Unpack(uiPacked);
 
-  // the slot that holds the layer, else the weakest one is given to it
+  bool bLocked[3] = {false, false, false};
+  for (plUInt32 i = 0; i < 3; ++i)
+  {
+    const plUInt8 uiIndex = s.m_Index[i];
+    bLocked[i] = s.m_Weight[i] > 0 && uiIndex != uiLayer && uiIndex < 32 && (uiLockedLayers & (1u << uiIndex)) != 0;
+  }
+
+  // the slot that holds the layer, else the weakest unlocked one is given to it
   plUInt32 k = 3;
   for (plUInt32 i = 0; i < 3; ++i)
     if (s.m_Index[i] == uiLayer && s.m_Weight[i] > 0)
@@ -116,38 +139,52 @@ plUInt64 plTerrainAddLayer(plUInt64 uiPacked, plUInt8 uiLayer, float fAmount)
 
   if (k == 3)
   {
-    k = 0;
-    for (plUInt32 i = 1; i < 3; ++i)
-      if (s.m_Weight[i] < s.m_Weight[k])
+    for (plUInt32 i = 0; i < 3; ++i)
+      if (!bLocked[i] && (k == 3 || s.m_Weight[i] < s.m_Weight[k]))
         k = i;
+
+    if (k == 3)
+      return uiPacked; // every slot holds a locked layer
 
     s.m_Index[k] = uiLayer;
     s.m_Weight[k] = 0;
   }
 
   float w[3];
-  for (plUInt32 i = 0; i < 3; ++i)
-    w[i] = s.m_Weight[i] / 255.0f;
-
-  w[k] = plMath::Min(1.0f, w[k] + fAmount);
-
-  // the other layers share what is left, in their current proportion
-  const float fRest = w[(k + 1) % 3] + w[(k + 2) % 3];
-  const float fLeft = 1.0f - w[k];
+  float fLocked = 0.0f;
   for (plUInt32 i = 0; i < 3; ++i)
   {
-    if (i != k)
+    w[i] = s.m_Weight[i] / 255.0f;
+    if (bLocked[i])
+      fLocked += w[i];
+  }
+
+  const float fFree = plMath::Max(0.0f, 1.0f - fLocked);
+  w[k] = plMath::Min(fFree, w[k] + fAmount);
+
+  // the other unlocked layers share what is left, in their current proportion
+  float fRest = 0.0f;
+  for (plUInt32 i = 0; i < 3; ++i)
+    if (i != k && !bLocked[i])
+      fRest += w[i];
+
+  const float fLeft = fFree - w[k];
+  for (plUInt32 i = 0; i < 3; ++i)
+  {
+    if (i != k && !bLocked[i])
       w[i] = fRest > 0.0f ? w[i] * fLeft / fRest : 0.0f;
   }
 
-  // a vertex that had no weight at all takes the layer fully
+  // nothing else unlocked to share with: the layer takes all that is free
   if (fRest <= 0.0f)
-    w[k] = 1.0f;
+    w[k] = fFree;
 
   plUInt32 uiSum = 0;
   for (plUInt32 i = 0; i < 3; ++i)
   {
-    s.m_Weight[i] = static_cast<plUInt8>(plMath::Clamp(w[i] * 255.0f + 0.5f, 0.0f, 255.0f));
+    // locked layers keep their exact weight
+    if (!bLocked[i])
+      s.m_Weight[i] = static_cast<plUInt8>(plMath::Clamp(w[i] * 255.0f + 0.5f, 0.0f, 255.0f));
     uiSum += s.m_Weight[i];
   }
 
@@ -180,6 +217,49 @@ plUInt64 plTerrainMakeHole(plUInt64 uiPacked)
   return Pack(hole);
 }
 
+plUInt64 plTerrainReplaceLayer(plUInt64 uiPacked, plUInt8 uiFrom, plUInt8 uiTo)
+{
+  if (plTerrainTileData::IsHole(uiPacked) || uiFrom == uiTo)
+    return uiPacked;
+
+  Slots s = Unpack(uiPacked);
+
+  plUInt32 uiToSlot = 3;
+  for (plUInt32 i = 0; i < 3; ++i)
+    if (s.m_Index[i] == uiTo && s.m_Weight[i] > 0)
+      uiToSlot = i;
+
+  bool bChanged = false;
+  for (plUInt32 i = 0; i < 3; ++i)
+  {
+    if (s.m_Index[i] != uiFrom || s.m_Weight[i] == 0)
+      continue;
+
+    bChanged = true;
+    if (uiToSlot != 3)
+    {
+      // the slot of uiTo takes the weight; this one empties
+      s.m_Weight[uiToSlot] = static_cast<plUInt8>(plMath::Min<plUInt32>(255u, plUInt32(s.m_Weight[uiToSlot]) + s.m_Weight[i]));
+      s.m_Weight[i] = 0;
+    }
+    else
+    {
+      s.m_Index[i] = uiTo;
+      uiToSlot = i;
+    }
+  }
+
+  if (!bChanged)
+    return uiPacked;
+
+  // unused slots do not keep a stale index
+  for (plUInt32 i = 0; i < 3; ++i)
+    if (s.m_Weight[i] == 0)
+      s.m_Index[i] = s.m_Index[uiToSlot];
+
+  return Pack(s);
+}
+
 plUInt64 plTerrainFillHole(plUInt64 uiPacked, plUInt8 uiBaseLayer)
 {
   if (!plTerrainTileData::IsHole(uiPacked))
@@ -209,7 +289,7 @@ plUInt64 plTerrainFillHole(plUInt64 uiPacked, plUInt8 uiBaseLayer)
   return Pack(s);
 }
 
-plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTileOrigin, float fGridSpacing, const plTerrainBrushStamp& stamp, const plTerrainHeightLookup& smoothLookup)
+plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTileOrigin, float fGridSpacing, const plTerrainBrushStamp& stamp, const plTerrainHeightLookup& smoothLookup, const plTerrainTileData* pStrokeBase)
 {
   plTerrainDirtyRect dirty;
 
@@ -263,16 +343,40 @@ plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTile
 
   const float fStrength = plMath::Clamp(stamp.m_fStrength, 0.0f, 1.0f);
 
+  // Paint and Erase fall off over at least two vertices, however hard the brush: a layer weight that jumps from full to
+  // nothing between neighbouring vertices renders as a stepped edge along the grid
+  float fSoftness = stamp.m_fSoftness;
+  if ((op == plTerrainBrushOp::Paint || op == plTerrainBrushOp::Erase) && stamp.m_fRadius > 0.0f)
+    fSoftness = plMath::Max(fSoftness, plMath::Min(1.0f, 2.0f * fGridSpacing / stamp.m_fRadius));
+
   for (plInt32 y = y0; y <= y1; ++y)
   {
     for (plInt32 x = x0; x <= x1; ++x)
     {
       const plVec2 vWorld = vTileOrigin + plVec2(static_cast<float>(x), static_cast<float>(y)) * fGridSpacing;
-      const float w = plTerrainBrushWeight((vWorld - stamp.m_vCenter).GetLength(), stamp.m_fRadius, stamp.m_fSoftness);
+      const float w = plTerrainBrushWeight((vWorld - stamp.m_vCenter).GetLength(), stamp.m_fRadius, fSoftness);
       if (w <= 0.0f)
         continue;
 
-      const float fEffect = fStrength * w;
+      // a pattern on Paint and Erase paints through it
+      const bool bMasked = stamp.m_pPattern != nullptr && (op == plTerrainBrushOp::Paint || op == plTerrainBrushOp::Erase);
+      const float fMask = bMasked ? stamp.m_PatternMapping.Evaluate(*stamp.m_pPattern, vWorld, stamp.m_vCenter, stamp.m_fRadius) : 1.0f;
+      float fEffect = fStrength * w * fMask;
+      if (bMasked && fEffect <= 0.0f)
+        continue;
+
+      // and holds within a stroke, as Pattern does: the layer goes toward its weight at the stroke's start plus the
+      // pattern's share of the rest, never past it, so the pattern stays visible however long the stroke rubs
+      if (bMasked && pStrokeBase != nullptr && pStrokeBase->GetCellsPerSide() == ref_tile.GetCellsPerSide() && pStrokeBase->HasLayers() && ref_tile.HasLayers())
+      {
+        const plUInt8 uiPainted = op == plTerrainBrushOp::Paint ? stamp.m_uiLayer : stamp.m_uiBaseLayer;
+        const float fBase = PackedLayerShare(pStrokeBase->GetLayers(x, y), uiPainted);
+        const float fNow = PackedLayerShare(ref_tile.GetLayers(x, y), uiPainted);
+        const float fTarget = fBase + (1.0f - fBase) * fMask;
+        if (fNow >= fTarget - 0.002f)
+          continue;
+        fEffect = (fTarget - fNow) * plMath::Min(1.0f, fStrength * w);
+      }
 
       if (bLayers)
       {
@@ -282,10 +386,10 @@ plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTile
         switch (op)
         {
           case plTerrainBrushOp::Paint:
-            uiNew = plTerrainAddLayer(uiOld, stamp.m_uiLayer, fEffect);
+            uiNew = plTerrainAddLayer(uiOld, stamp.m_uiLayer, fEffect, stamp.m_uiLockedLayers);
             break;
           case plTerrainBrushOp::Erase:
-            uiNew = plTerrainAddLayer(uiOld, stamp.m_uiBaseLayer, fEffect);
+            uiNew = plTerrainAddLayer(uiOld, stamp.m_uiBaseLayer, fEffect, stamp.m_uiLockedLayers);
             break;
           case plTerrainBrushOp::Hole:
             if (w >= 0.5f)
@@ -342,6 +446,22 @@ plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTile
           fNew = fOld + plTerrainNoise2D(vWorld / plMath::Max(stamp.m_fNoiseScale, 0.01f)) * stamp.m_fAmount * fEffect;
           break;
 
+        case plTerrainBrushOp::Pattern:
+        {
+          if (stamp.m_pPattern == nullptr)
+            break;
+
+          // toward the height at the stroke's start plus the pattern, and only that way: later dabs of a stroke add to
+          // what earlier ones raised instead of pulling it back, and rubbing over a spot does not pile it up
+          const float fBase = (pStrokeBase != nullptr && pStrokeBase->GetCellsPerSide() == ref_tile.GetCellsPerSide()) ? pStrokeBase->GetHeight(x, y) : fOld;
+          const float fPattern = stamp.m_PatternMapping.Evaluate(*stamp.m_pPattern, vWorld, stamp.m_vCenter, stamp.m_fRadius);
+          const float fTarget = fBase + (stamp.m_bInvert ? -fPattern : fPattern) * stamp.m_fAmount;
+          const bool bToward = stamp.m_bInvert ? fTarget < fOld : fTarget > fOld;
+          if (bToward)
+            fNew = fOld + (fTarget - fOld) * plMath::Min(1.0f, fEffect);
+          break;
+        }
+
         default:
           break;
       }
@@ -355,4 +475,29 @@ plTerrainDirtyRect plTerrainApplyStamp(plTerrainTileData& ref_tile, plVec2 vTile
   }
 
   return dirty;
+}
+
+void plTerrainAddLayerCoverage(const plTerrainTileData& tile, plUInt8 uiDefaultLayer, plArrayPtr<double> inout_coverage)
+{
+  PL_ASSERT_DEV(inout_coverage.GetCount() >= 256, "Layer coverage needs one entry per layer index");
+
+  if (!tile.HasLayers())
+  {
+    inout_coverage[uiDefaultLayer] += static_cast<double>(tile.GetHeights().GetCount());
+    return;
+  }
+
+  for (plUInt64 uiPacked : tile.GetLayers())
+  {
+    if (plTerrainTileData::IsHole(uiPacked))
+    {
+      inout_coverage[plTerrainTileData::s_uiHoleLayer] += 1.0;
+      continue;
+    }
+
+    plUInt8 indices[3], weights[3];
+    plTerrainTileData::UnpackLayers(uiPacked, indices, weights);
+    for (plUInt32 i = 0; i < 3; ++i)
+      inout_coverage[indices[i]] += weights[i] / 255.0;
+  }
 }

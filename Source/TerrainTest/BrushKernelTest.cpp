@@ -346,3 +346,104 @@ PL_CREATE_SIMPLE_TEST(TerrainEditing, Holes)
       PL_TEST_BOOL(!tile.IsHole(x, y));
   PL_TEST_FLOAT(LayerWeight(tile.GetLayers(16, 16), 2), 1.0f, 0.0f);
 }
+
+PL_CREATE_SIMPLE_TEST(TerrainEditing, LockedLayers)
+{
+  // grass 60 %, rock 40 %; rock is locked
+  const plUInt8 indices[3] = {1, 2, 0};
+  const plUInt8 weights[3] = {153, 102, 0};
+  const plUInt64 uiBefore = plTerrainTileData::PackLayers(indices, weights);
+  constexpr plUInt32 uiRock = 1u << 2;
+
+  PL_TEST_BLOCK(plTestBlock::Enabled, "Painting takes only from unlocked layers")
+  {
+    const plUInt64 uiKept = plTerrainAddLayer(uiBefore, 3, 0.5f, uiRock);
+    PL_TEST_FLOAT(LayerWeight(uiKept, 2), 0.4f, 0.005f);
+    PL_TEST_FLOAT(LayerWeight(uiKept, 3), 0.5f, 0.01f);
+    PL_TEST_FLOAT(LayerWeight(uiKept, 1), 0.1f, 0.01f);
+    PL_TEST_INT(WeightSum(uiKept), 255);
+
+    // nothing locked: the rock gives way too
+    const plUInt64 uiFree = plTerrainAddLayer(uiBefore, 3, 0.5f);
+    PL_TEST_FLOAT(LayerWeight(uiFree, 2), 0.2f, 0.01f);
+    PL_TEST_FLOAT(LayerWeight(uiFree, 1), 0.3f, 0.01f);
+
+    // a full dab fills all that the lock leaves
+    const plUInt64 uiFull = plTerrainAddLayer(uiBefore, 3, 1.0f, uiRock);
+    PL_TEST_FLOAT(LayerWeight(uiFull, 2), 0.4f, 0.005f);
+    PL_TEST_FLOAT(LayerWeight(uiFull, 3), 0.6f, 0.005f);
+  }
+
+  PL_TEST_BLOCK(plTestBlock::Enabled, "A locked layer keeps its slot")
+  {
+    // three layers on the vertex; without the lock the fourth would take the rock's slot, the weakest
+    const plUInt8 full[3] = {1, 2, 4};
+    const plUInt8 fullWeights[3] = {155, 40, 60};
+    const plUInt64 uiFull = plTerrainTileData::PackLayers(full, fullWeights);
+    PL_TEST_FLOAT(LayerWeight(plTerrainAddLayer(uiFull, 3, 0.5f), 2), 0.0f, 0.0f);
+
+    const plUInt64 uiKept = plTerrainAddLayer(uiFull, 3, 0.5f, uiRock);
+    PL_TEST_FLOAT(LayerWeight(uiKept, 2), 40.0f / 255.0f, 0.0001f);
+    PL_TEST_BOOL(LayerWeight(uiKept, 3) > 0.4f);
+    PL_TEST_FLOAT(LayerWeight(uiKept, 4), 0.0f, 0.0f); // the weakest unlocked one gave its slot
+    PL_TEST_INT(WeightSum(uiKept), 255);
+
+    // every slot locked: nothing changes
+    PL_TEST_INT(plTerrainAddLayer(uiFull, 3, 0.5f, (1u << 1) | (1u << 2) | (1u << 4)), uiFull);
+  }
+
+  PL_TEST_BLOCK(plTestBlock::Enabled, "A stroke over a locked layer")
+  {
+    plTerrainTileData tile;
+    tile.Reset(32);
+    tile.EnsureLayers(0);
+    for (plUInt32 y = 0; y <= 32; ++y)
+      for (plUInt32 x = 0; x <= 32; ++x)
+        tile.SetLayers(x, y, uiBefore);
+
+    plTerrainBrushStamp stamp;
+    stamp.m_Op = plTerrainBrushOp::Paint;
+    stamp.m_vCenter = plVec2(16.0f, 16.0f);
+    stamp.m_fRadius = 8.0f;
+    stamp.m_fStrength = 1.0f;
+    stamp.m_uiLayer = 3;
+    stamp.m_uiLockedLayers = uiRock;
+    for (plUInt32 k = 0; k < 4; ++k)
+      plTerrainApplyStamp(tile, plVec2::MakeZero(), 1.0f, stamp);
+
+    PL_TEST_FLOAT(LayerWeight(tile.GetLayers(16, 16), 2), 0.4f, 0.005f);
+    PL_TEST_FLOAT(LayerWeight(tile.GetLayers(16, 16), 3), 0.6f, 0.005f);
+
+    // Erase paints the base back and keeps the lock too
+    stamp.m_Op = plTerrainBrushOp::Erase;
+    stamp.m_uiBaseLayer = 1;
+    for (plUInt32 k = 0; k < 4; ++k)
+      plTerrainApplyStamp(tile, plVec2::MakeZero(), 1.0f, stamp);
+    PL_TEST_FLOAT(LayerWeight(tile.GetLayers(16, 16), 2), 0.4f, 0.005f);
+    PL_TEST_FLOAT(LayerWeight(tile.GetLayers(16, 16), 1), 0.6f, 0.005f);
+  }
+}
+
+PL_CREATE_SIMPLE_TEST(TerrainEditing, ReplaceLayer)
+{
+  // grass 60 %, rock 40 %: deleting rock gives its weight to the base layer 0
+  const plUInt8 indices[3] = {1, 2, 0};
+  const plUInt8 weights[3] = {153, 102, 0};
+  const plUInt64 uiPacked = plTerrainTileData::PackLayers(indices, weights);
+
+  const plUInt64 uiNoRock = plTerrainReplaceLayer(uiPacked, 2, 0);
+  PL_TEST_FLOAT(LayerWeight(uiNoRock, 2), 0.0f, 0.0f);
+  PL_TEST_FLOAT(LayerWeight(uiNoRock, 0), 0.4f, 0.005f);
+  PL_TEST_FLOAT(LayerWeight(uiNoRock, 1), 0.6f, 0.005f);
+  PL_TEST_INT(WeightSum(uiNoRock), 255);
+
+  // into a layer that is already there: the weights merge
+  const plUInt64 uiMerged = plTerrainReplaceLayer(uiPacked, 2, 1);
+  PL_TEST_FLOAT(LayerWeight(uiMerged, 1), 1.0f, 0.0f);
+  PL_TEST_INT(WeightSum(uiMerged), 255);
+
+  // a layer that is not there, and holes, are left alone
+  PL_TEST_INT(plTerrainReplaceLayer(uiPacked, 5, 0), uiPacked);
+  const plUInt64 uiHole = plTerrainMakeHole(uiPacked);
+  PL_TEST_INT(plTerrainReplaceLayer(uiHole, 1, 0), uiHole);
+}

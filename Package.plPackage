@@ -8,7 +8,7 @@
 PackageInfo
 {
 	string %Id{"plasma.terrain"}
-	string %Version{"1.4.0"}
+	string %Version{"1.5.0"}
 	string %Publisher{"PlasmaTechnology"}
 	string %License{"MIT"}
 	string %Homepage{"https://plasmagameengine.com"}
@@ -27,7 +27,7 @@ The terrain shaders ship with the engine, so installing this needs nothing furth
 	string %Banner{"Branding/TerrainBanner.png"}
 
 	string %EditorPlugins{"plEditorPluginTerrain"}
-	string %EditorEnginePlugins{}
+	string %EditorEnginePlugins{"plEnginePluginTerrain"}
 	string %RuntimePlugins{"plTerrainPlugin"}
 	string %PackageDependencies{}
 
