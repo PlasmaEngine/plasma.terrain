@@ -558,7 +558,11 @@ void plTerrainPatchComponentManager::Update(const plWorldModule::UpdateContext& 
       if (pComp->m_bHeightImageDirty && pComp->m_uiHeightfieldIndex != plInvalidIndex)
       {
         if (auto* pSystem = GetWorld()->GetModule<plTerrainSystem>())
+        {
+          // an editor's override showed edits until their images were written; the reloaded images hold them now
+          pSystem->ClearSourceOverride(pComp->m_uiHeightfieldIndex);
           pSystem->ModifyHeightfield(pComp->m_uiHeightfieldIndex); // marks patch dirty for rebake
+        }
         pComp->m_bHeightImageDirty = false;
       }
 

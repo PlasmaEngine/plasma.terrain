@@ -2,6 +2,7 @@
 
 #include <Core/World/World.h>
 #include <Foundation/Algorithm/HashStream.h>
+#include <Foundation/Algorithm/HashingUtils.h>
 #include <Foundation/Configuration/Startup.h>
 #include <Foundation/Math/Float16.h>
 #include <GameEngine/Utils/ImageDataResource.h>
@@ -201,6 +202,10 @@ plUInt32 plTerrainSystem::CreateHeightfield(plUInt32 uiCellsPerSide)
 
   plTerrainData_Heightfield& patch = m_Patches[uiIndex];
   patch.m_uiCellsPerSide = uiCellsPerSide;
+  patch.m_Source = plTerrainTileData();
+  patch.m_bSourceOverride = false;
+  patch.m_uiSourceKey = 0;
+  patch.m_BorderNeighbours.Clear();
   patch.m_bInUse = true;
   patch.m_bDirty = true;
   patch.m_bPublishDirty = true;
@@ -259,6 +264,18 @@ void plTerrainSystem::InternalRemoveHeightfield(plUInt32& uiIdx)
 
   auto& data = m_Patches[uiIdx];
   uiIdx = plInvalidIndex;
+
+  // the patches around it read their border rings from it; they fall back to their own edge now
+  for (plUInt32 uiNeighbour : data.m_BorderNeighbours)
+  {
+    if (uiNeighbour < m_Patches.GetCount() && m_Patches[uiNeighbour].m_bInUse)
+      m_Patches[uiNeighbour].m_bDirty = true;
+  }
+
+  data.m_BorderNeighbours.Clear();
+  data.m_Source = plTerrainTileData();
+  data.m_bSourceOverride = false;
+  data.m_uiSourceKey = 0;
 
   if (!data.m_hBakedHeights.IsInvalidated())
   {
@@ -691,6 +708,164 @@ plUInt32 plTerrainSystem::GetCellsPerSide(plUInt32 uiPatchIndex) const
   return (uiPatchIndex < m_Patches.GetCount()) ? m_Patches[uiPatchIndex].m_uiCellsPerSide : 128;
 }
 
+void plTerrainSystem::SetSourceOverride(plUInt32 uiPatchIndex, const plTerrainTileData& source)
+{
+  auto& patch = ModifyHeightfield(uiPatchIndex);
+  PL_ASSERT_DEV(source.GetCellsPerSide() == patch.m_uiCellsPerSide, "Source override has {} cells per side, the patch {}", source.GetCellsPerSide(), patch.m_uiCellsPerSide);
+
+  patch.m_Source = source;
+  patch.m_bSourceOverride = true;
+}
+
+plTerrainTileData& plTerrainSystem::ModifySourceOverride(plUInt32 uiPatchIndex)
+{
+  auto& patch = ModifyHeightfield(uiPatchIndex);
+
+  if (!patch.m_bSourceOverride && patch.m_Source.IsEmpty())
+    ReadSourceFromImages(patch);
+
+  patch.m_bSourceOverride = true;
+  return patch.m_Source;
+}
+
+void plTerrainSystem::ClearSourceOverride(plUInt32 uiPatchIndex)
+{
+  if (uiPatchIndex >= m_Patches.GetCount() || !m_Patches[uiPatchIndex].m_bSourceOverride)
+    return;
+
+  ModifyHeightfield(uiPatchIndex).m_bSourceOverride = false;
+}
+
+bool plTerrainSystem::HasSourceOverride(plUInt32 uiPatchIndex) const
+{
+  return uiPatchIndex < m_Patches.GetCount() && m_Patches[uiPatchIndex].m_bSourceOverride;
+}
+
+const plTerrainTileData& plTerrainSystem::GetSource(plUInt32 uiPatchIndex)
+{
+  auto& patch = m_Patches[uiPatchIndex];
+
+  if (patch.m_Source.IsEmpty())
+    ReadSourceFromImages(patch);
+
+  return patch.m_Source;
+}
+
+void plTerrainSystem::ReadSourceFromImages(plTerrainData_Heightfield& ref_patch)
+{
+  ref_patch.m_Source.Reset(ref_patch.m_uiCellsPerSide);
+
+  if (ref_patch.m_hHeightImage.IsValid() && ref_patch.m_fHeightScale > 0.0f)
+  {
+    plResourceLock<plImageDataResource> imgLock(ref_patch.m_hHeightImage, plResourceAcquireMode::BlockTillLoaded_NeverFail);
+    if (imgLock.GetAcquireResult() == plResourceAcquireResult::Final)
+      ref_patch.m_Source.ReadHeights(imgLock->GetDescriptor().m_Image, ref_patch.m_vImageOffset, ref_patch.m_vImageSize, ref_patch.m_fHeightScale);
+  }
+
+  if (ref_patch.m_hLayerImage.IsValid())
+  {
+    plResourceLock<plImageDataResource> imgLock(ref_patch.m_hLayerImage, plResourceAcquireMode::BlockTillLoaded_NeverFail);
+    if (imgLock.GetAcquireResult() == plResourceAcquireResult::Final)
+      ref_patch.m_Source.ReadLayers(imgLock->GetDescriptor().m_Image, ref_patch.m_vImageOffset, ref_patch.m_vImageSize);
+  }
+}
+
+void plTerrainSystem::FindNeighbours(plUInt32 uiPatchIndex, plTerrainTileNeighbours& out_neighbours, plUInt32* out_pIndices)
+{
+  out_neighbours = plTerrainTileNeighbours();
+
+  if (out_pIndices != nullptr)
+  {
+    for (plUInt32 i = 0; i < 9; ++i)
+      out_pIndices[i] = plInvalidIndex;
+  }
+
+  const auto& self = m_Patches[uiPatchIndex];
+  out_neighbours.m_pTiles[1][1] = &GetSource(uiPatchIndex);
+
+  const float fPatchSize = self.m_fGridSpacing * static_cast<float>(self.m_uiCellsPerSide);
+  if (fPatchSize <= 0.0f)
+    return;
+
+  const plTransform invSelf = self.m_GlobalTransform.GetInverse();
+  // a neighbour is off its grid position by less than a hundredth of a cell
+  const float fTolerance = 0.01f / static_cast<float>(self.m_uiCellsPerSide);
+
+  for (plUInt32 j = 0; j < m_Patches.GetCount(); ++j)
+  {
+    const auto& other = m_Patches[j];
+    if (j == uiPatchIndex || !other.m_bInUse || other.m_uiCellsPerSide != self.m_uiCellsPerSide)
+      continue;
+
+    if (!plMath::IsEqual(other.m_fGridSpacing, self.m_fGridSpacing, self.m_fGridSpacing * 0.001f))
+      continue;
+
+    if (!other.m_GlobalTransform.m_qRotation.IsEqualRotation(self.m_GlobalTransform.m_qRotation, 0.0001f) ||
+        !other.m_GlobalTransform.m_vScale.IsEqual(self.m_GlobalTransform.m_vScale, 0.0001f))
+      continue;
+
+    // the other patch's origin in this patch's space, in patch sizes
+    const plVec3 vLocal = invSelf.TransformPosition(other.m_GlobalTransform.m_vPosition);
+    const float fX = vLocal.x / fPatchSize;
+    const float fY = vLocal.y / fPatchSize;
+    const float fRoundX = plMath::Round(fX);
+    const float fRoundY = plMath::Round(fY);
+
+    if (plMath::Abs(fX - fRoundX) > fTolerance || plMath::Abs(fY - fRoundY) > fTolerance)
+      continue;
+
+    const plInt32 dx = static_cast<plInt32>(fRoundX);
+    const plInt32 dy = static_cast<plInt32>(fRoundY);
+    if ((dx == 0 && dy == 0) || plMath::Abs(dx) > 1 || plMath::Abs(dy) > 1)
+      continue;
+
+    out_neighbours.m_pTiles[dy + 1][dx + 1] = &GetSource(j);
+    out_neighbours.m_fHeightOffset[dy + 1][dx + 1] = vLocal.z;
+
+    if (out_pIndices != nullptr)
+      out_pIndices[(dy + 1) * 3 + (dx + 1)] = j;
+  }
+}
+
+void plTerrainSystem::RefreshSources()
+{
+  for (plUInt32 i = 0; i < m_Patches.GetCount(); ++i)
+  {
+    auto& patch = m_Patches[i];
+    if (!patch.m_bInUse || !patch.m_bDirty)
+      continue;
+
+    if (!patch.m_bSourceOverride)
+      ReadSourceFromImages(patch);
+
+    plUInt64 uiKey = patch.m_Source.ComputeHash();
+    uiKey = plHashingUtils::xxHash64(&patch.m_GlobalTransform, sizeof(plTransform), uiKey);
+    uiKey = plHashingUtils::xxHash64(&patch.m_fGridSpacing, sizeof(float), uiKey);
+
+    if (uiKey == patch.m_uiSourceKey)
+      continue;
+
+    patch.m_uiSourceKey = uiKey;
+
+    // the neighbours it had and the ones it has now read their border rings from it
+    for (plUInt32 uiNeighbour : patch.m_BorderNeighbours)
+    {
+      if (uiNeighbour < m_Patches.GetCount() && m_Patches[uiNeighbour].m_bInUse)
+        m_Patches[uiNeighbour].m_bDirty = true;
+    }
+
+    plTerrainTileNeighbours neighbours;
+    plUInt32 indices[9];
+    FindNeighbours(i, neighbours, indices);
+
+    for (plUInt32 uiNeighbour : indices)
+    {
+      if (uiNeighbour != plInvalidIndex)
+        m_Patches[uiNeighbour].m_bDirty = true;
+    }
+  }
+}
+
 plUInt32 plTerrainSystem::CreatePointBrush()
 {
   for (plUInt32 idx = 0; idx < m_PointBrushes.GetCount(); ++idx)
@@ -784,6 +959,8 @@ void plTerrainSystem::UpdateTerrain()
     return;
 
   PL_PROFILE_SCOPE("UpdateTerrain");
+
+  RefreshSources();
 
   plRenderContext* pRenderContext = plRenderContext::GetDefaultInstance();
   plGALDevice* pDevice = plGALDevice::GetDefaultDevice();
@@ -1027,37 +1204,33 @@ void plTerrainSystem::UpdateHeightfield(plUInt32 uiIndex, plRenderContext* pRend
 
   auto hBrushBuffer = CreateBrushBuffer(brushCPUData, pDevice, pCommandEncoder);
 
-  // Build source height data by sampling the height image (or zeros if no image is assigned).
+  // The stored grid: the patch's source plus 4 rings read from the neighbouring patches (or its own edge repeated).
   const plUInt32 S = patch.m_uiCellsPerSide + 9;
-  const plUInt32 V = patch.m_uiCellsPerSide + 1;
-  plDynamicArray<float> srcHeights;
-  srcHeights.SetCount(S * S, 0.0f);
+  plTerrainTileNeighbours neighbours;
+  plUInt32 neighbourIndices[9];
+  FindNeighbours(uiIndex, neighbours, neighbourIndices);
 
-  if (patch.m_hHeightImage.IsValid() && patch.m_fHeightScale > 0.0f)
+  patch.m_BorderNeighbours.Clear();
+  for (plUInt32 uiNeighbour : neighbourIndices)
   {
-    plResourceLock<plImageDataResource> imgLock(patch.m_hHeightImage, plResourceAcquireMode::BlockTillLoaded_NeverFail);
-    if (imgLock.GetAcquireResult() == plResourceAcquireResult::Final)
-    {
-      const plImage& img = imgLock->GetDescriptor().m_Image;
-      const plColor* pPixels = img.GetPixelPointer<plColor>();
-      const plUInt32 uiImgW = img.GetWidth();
-      const plUInt32 uiImgH = img.GetHeight();
-      const float fInvV = (V > 1) ? 1.0f / static_cast<float>(V - 1) : 0.0f;
-
-      for (plUInt32 sRow = 0; sRow < S; ++sRow)
-      {
-        for (plUInt32 sCol = 0; sCol < S; ++sCol)
-        {
-          // Clamp stored-grid coords to the inner vertex range, replicating border values.
-          const plUInt32 iRow = static_cast<plUInt32>(plMath::Clamp(static_cast<plInt32>(sRow) - 4, 0, static_cast<plInt32>(V) - 1));
-          const plUInt32 iCol = static_cast<plUInt32>(plMath::Clamp(static_cast<plInt32>(sCol) - 4, 0, static_cast<plInt32>(V) - 1));
-          const float u = patch.m_vImageOffset.x + static_cast<float>(iCol) * fInvV * patch.m_vImageSize.x;
-          const float v = patch.m_vImageOffset.y + static_cast<float>(iRow) * fInvV * patch.m_vImageSize.y;
-          srcHeights[sRow * S + sCol] = plImageUtils::BilinearSample(pPixels, uiImgW, uiImgH, plImageAddressMode::Clamp, plVec2(u, v)).r * patch.m_fHeightScale;
-        }
-      }
-    }
+    if (uiNeighbour != plInvalidIndex)
+      patch.m_BorderNeighbours.PushBack(uiNeighbour);
   }
+
+  plDynamicArray<float> srcHeights;
+  srcHeights.SetCountUninitialized(S * S);
+
+  // The source mask is the painted layers when the source has any, else the CPU mask (all zero: default material).
+  plDynamicArray<plUInt64> layerMask;
+  plArrayPtr<const plUInt64> sourceMask = patch.m_MaskData;
+
+  if (patch.m_Source.HasLayers())
+  {
+    layerMask.SetCountUninitialized(S * S);
+    sourceMask = layerMask;
+  }
+
+  plTerrainBuildStoredSource(neighbours, srcHeights, layerMask);
 
   // Upload source heights to a transient buffer
   plGALBufferCreationDescription srcDesc;
@@ -1070,56 +1243,6 @@ void plTerrainSystem::UpdateHeightfield(plUInt32 uiIndex, plRenderContext* pRend
 
   pCommandEncoder->UpdateBuffer(hSourceBuffer, 0, plArrayPtr<const plUInt8>(reinterpret_cast<const plUInt8*>(srcHeights.GetData()), srcHeights.GetCount() * sizeof(float)),
     plGALUpdateMode::AheadOfTime);
-
-  // The source mask is the painted layer map when one is assigned, else the CPU mask.
-  plDynamicArray<plUInt64> layerMask;
-  plArrayPtr<const plUInt64> sourceMask = patch.m_MaskData;
-
-  if (patch.m_hLayerImage.IsValid())
-  {
-    plResourceLock<plImageDataResource> imgLock(patch.m_hLayerImage, plResourceAcquireMode::BlockTillLoaded_NeverFail);
-    if (imgLock.GetAcquireResult() == plResourceAcquireResult::Final)
-    {
-      const plImage& img = imgLock->GetDescriptor().m_Image;
-      const plColor* pPixels = img.GetPixelPointer<plColor>();
-      const plInt32 iImgW = static_cast<plInt32>(img.GetWidth());
-      const plInt32 iImgH = static_cast<plInt32>(img.GetHeight());
-      const float fInvV = (V > 1) ? 1.0f / static_cast<float>(V - 1) : 0.0f;
-
-      layerMask.SetCount(S * S, 0ull);
-
-      for (plUInt32 sRow = 0; sRow < S; ++sRow)
-      {
-        for (plUInt32 sCol = 0; sCol < S; ++sCol)
-        {
-          const plUInt32 iRow = static_cast<plUInt32>(plMath::Clamp(static_cast<plInt32>(sRow) - 4, 0, static_cast<plInt32>(V) - 1));
-          const plUInt32 iCol = static_cast<plUInt32>(plMath::Clamp(static_cast<plInt32>(sCol) - 4, 0, static_cast<plInt32>(V) - 1));
-          const float u = patch.m_vImageOffset.x + static_cast<float>(iCol) * fInvV * patch.m_vImageSize.x;
-          const float v = patch.m_vImageOffset.y + static_cast<float>(iRow) * fInvV * patch.m_vImageSize.y;
-
-          // Layer indices cannot be interpolated, so the nearest texel is taken.
-          const plInt32 x = plMath::Clamp(static_cast<plInt32>(u * iImgW), 0, iImgW - 1);
-          const plInt32 y = plMath::Clamp(static_cast<plInt32>(v * iImgH), 0, iImgH - 1);
-          const plColor& texel = pPixels[y * iImgW + x];
-
-          auto decode = [](float fChannel, plUInt64& ref_uiIndex, plUInt64& ref_uiWeight) {
-            const plUInt32 uiValue = static_cast<plUInt32>(plMath::Clamp(fChannel, 0.0f, 1.0f) * 65535.0f + 0.5f);
-            ref_uiIndex = uiValue >> 8;
-            ref_uiWeight = uiValue & 0xFFu;
-          };
-
-          plUInt64 idx0, w0, idx1, w1, idx2, w2;
-          decode(texel.r, idx0, w0);
-          decode(texel.g, idx1, w1);
-          decode(texel.b, idx2, w2);
-
-          layerMask[sRow * S + sCol] = idx0 | (idx1 << 8) | (idx2 << 16) | (w0 << 24) | (w1 << 32) | (w2 << 40);
-        }
-      }
-
-      sourceMask = layerMask;
-    }
-  }
 
   // Upload source material mask to a transient buffer
   plGALBufferCreationDescription srcMaskDesc;
