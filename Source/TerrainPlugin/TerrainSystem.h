@@ -164,7 +164,7 @@ struct plTerrainData_Voxel
   plGALBufferHandle m_hGpuMeshDrawArgs;
 
   /// CPU copies after GPU mesh readback.
-  plDynamicArray<VoxelGpuVertex, plAlignedAllocatorWrapper> m_CpuMeshVertices;
+  plDynamicArray<VoxelGpuVertex> m_CpuMeshVertices;
   plDynamicArray<plUInt32> m_CpuMeshIndices;
   plUInt32 m_uiCpuMeshVertexCount = 0;
   plUInt32 m_uiCpuMeshPrimitiveCount = 0;
