@@ -179,19 +179,19 @@ bool plTerrainLayerPanel::FollowPanel()
     ReadSliders(m_pContent, m_PanelSliders);
     ReadBrushSettings();
   };
-  m_pContent = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pContent, plFoundation::GetDefaultAllocator()));
+  m_pContent = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pContent));
 
   plEditorUiTerrainLayerContent* pCard = PL_DEFAULT_NEW(plEditorUiTerrainLayerContent, "Terrain.UnderBrush");
-  m_pCard = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pCard, plFoundation::GetDefaultAllocator()));
+  m_pCard = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pCard));
 
   plEditorUiTerrainLayerContent* pRing = PL_DEFAULT_NEW(plEditorUiTerrainLayerContent, "Terrain.LayerRing");
   pRing->m_OnElement = pContent->m_OnElement;
   pRing->m_OnUpdate = [this]()
   { ReadSliders(m_pRing, m_RingSliders); };
-  m_pRing = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pRing, plFoundation::GetDefaultAllocator()));
+  m_pRing = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pRing));
 
   plEditorUiTerrainLayerContent* pLegend = PL_DEFAULT_NEW(plEditorUiTerrainLayerContent, "Terrain.PaintKeys");
-  m_pLegend = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pLegend, plFoundation::GetDefaultAllocator()));
+  m_pLegend = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pLegend));
 
   m_PanelSliders = ShownSliders();
   m_RingSliders = ShownSliders();

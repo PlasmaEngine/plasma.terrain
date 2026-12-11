@@ -209,7 +209,7 @@ bool plTerrainEditStrip::FollowPanel()
   pContent->m_OnUpdate = [this]()
   { ReadSliders(); };
 
-  m_pContent = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pContent, plFoundation::GetDefaultAllocator()));
+  m_pContent = m_pPanel->AddChild(plUniquePtr<plEditorUiContent>(pContent));
   m_fShownRadius = m_fShownStrength = m_fShownFalloff = -1.0f;
   return true;
 }
