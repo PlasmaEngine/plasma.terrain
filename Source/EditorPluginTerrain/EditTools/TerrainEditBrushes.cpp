@@ -71,8 +71,7 @@ namespace
     const plDocumentObject* pObject = pDocument->GetPropertyObject();
 
     pAccessor->StartTransaction("Save Terrain Brush");
-    plHybridArray<const plAbstractProperty*, 32> properties;
-    plGetStaticRTTI<plTerrainBrushPreset>()->GetAllProperties(properties);
+    const auto properties = plGetStaticRTTI<plTerrainBrushPreset>()->GetAllProperties();
     for (const plAbstractProperty* pProperty : properties)
     {
       if (pProperty->GetCategory() != plPropertyCategory::Member)
