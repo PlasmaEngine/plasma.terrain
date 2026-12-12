@@ -16,7 +16,7 @@ struct PL_TERRAINPLUGIN_DLL plTerrainModifyMode3D
 };
 PL_DECLARE_REFLECTABLE_TYPE(PL_TERRAINPLUGIN_DLL, plTerrainModifyMode3D);
 
-using plTerrainBrush3DComponentManager = plComponentManager<class plTerrainBrush3DComponent, plBlockStorageType::Compact>;
+using plTerrainBrush3DComponentManager = plComponentManager<class plTerrainBrush3DComponent>;
 
 /// 3D (volumetric) terrain brush: carves or fills solid voxel volumes.
 ///

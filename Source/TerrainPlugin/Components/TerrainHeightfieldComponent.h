@@ -16,9 +16,9 @@ struct plResourceEvent;
 
 using plMaterialResourceHandle = plTypedResourceHandle<class plMaterialResource>;
 
-class PL_TERRAINPLUGIN_DLL plTerrainPatchComponentManager : public plComponentManager<class plTerrainHeightfieldComponent, plBlockStorageType::Compact>
+class PL_TERRAINPLUGIN_DLL plTerrainPatchComponentManager : public plComponentManager<class plTerrainHeightfieldComponent>
 {
-  using SUPER = plComponentManager<plTerrainHeightfieldComponent, plBlockStorageType::Compact>;
+  using SUPER = plComponentManager<plTerrainHeightfieldComponent>;
 
 public:
   plTerrainPatchComponentManager(plWorld* pWorld);

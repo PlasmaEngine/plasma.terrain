@@ -13,9 +13,9 @@ struct plMsgTransformChanged;
 using plMaterialResourceHandle = plTypedResourceHandle<class plMaterialResource>;
 using plSurfaceResourceHandle = plTypedResourceHandle<class plSurfaceResource>;
 
-class PL_TERRAINPLUGIN_DLL plTerrainVoxelComponentManager : public plComponentManager<class plTerrainVoxelComponent, plBlockStorageType::Compact>
+class PL_TERRAINPLUGIN_DLL plTerrainVoxelComponentManager : public plComponentManager<class plTerrainVoxelComponent>
 {
-  using SUPER = plComponentManager<plTerrainVoxelComponent, plBlockStorageType::Compact>;
+  using SUPER = plComponentManager<plTerrainVoxelComponent>;
 
 public:
   plTerrainVoxelComponentManager(plWorld* pWorld)

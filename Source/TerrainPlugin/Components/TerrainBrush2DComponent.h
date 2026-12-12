@@ -17,7 +17,7 @@ struct PL_TERRAINPLUGIN_DLL plTerrainModifyMode2D
 };
 PL_DECLARE_REFLECTABLE_TYPE(PL_TERRAINPLUGIN_DLL, plTerrainModifyMode2D);
 
-using plTerrainBrush2DComponentManager = plComponentManager<class plTerrainBrush2DComponent, plBlockStorageType::Compact>;
+using plTerrainBrush2DComponentManager = plComponentManager<class plTerrainBrush2DComponent>;
 
 /// 2D terrain brush: raises, lowers, or sets the heightfield surface.
 ///
