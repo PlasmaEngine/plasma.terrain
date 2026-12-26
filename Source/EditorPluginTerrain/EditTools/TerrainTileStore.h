@@ -13,6 +13,7 @@ class plDocumentObject;
 class plGameObjectDocument;
 class plObjectAccessorBase;
 struct plDocumentEvent;
+struct plDocumentSaveDependencies;
 
 /// \brief The heightfields the terrain tools edit, as tiles in memory, per heightfield component.
 ///
@@ -45,6 +46,7 @@ public:
     float m_fHeightScale = 1.0f;
     plString m_sHeightImage;                   ///< asset GUIDs as the component references them
     plString m_sLayerImage;
+    plUInt64 m_uiSourceHash = 0;              ///< data before editing, or the last successfully saved revision
     bool m_bDirty = false;                     ///< changed since it was written
     bool m_bPreviewed = false;                 ///< the engine process has the whole tile
   };
@@ -90,7 +92,11 @@ public:
 
 private:
   plStatus ReadTile(Tile& ref_tile, const plDocumentObject* pComponent, plString& out_sProblem);
+#if __has_include(<ToolsFoundation/Document/DocumentSaveDependencies.h>)
+  void CollectSaveDependencies(plDocumentSaveDependencies& ref_save);
+#else
   void DocumentEventHandler(const plDocumentEvent& e);
+#endif
   void DocumentManagerEventHandler(const plDocumentManager::Event& e);
 
   plHashTable<plUuid, plSharedPtr<Tile>> m_Tiles;

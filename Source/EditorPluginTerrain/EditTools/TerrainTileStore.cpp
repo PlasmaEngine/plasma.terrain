@@ -4,11 +4,18 @@
 #include <EditorFramework/Assets/AssetCurator.h>
 #include <EditorFramework/Assets/AssetDocumentManager.h>
 #include <EditorFramework/Document/GameObjectDocument.h>
+#include <EditorPluginTerrain/EditTools/TerrainTileSave.h>
 #include <EditorPluginTerrain/EditTools/TerrainTileStore.h>
+#include <Foundation/Containers/HashSet.h>
+#include <Foundation/IO/FileSystem/DeferredFileWriter.h>
 #include <Foundation/IO/OSFile.h>
 #include <Foundation/Strings/PathUtils.h>
 #include <Foundation/Utilities/ConversionUtils.h>
+#include <Texture/Image/Formats/ImageFileFormat.h>
 #include <Texture/Image/Image.h>
+#if __has_include(<ToolsFoundation/Document/DocumentSaveDependencies.h>)
+#  include <ToolsFoundation/Document/DocumentSaveDependencies.h>
+#endif
 #include <ToolsFoundation/Document/DocumentManager.h>
 #include <ToolsFoundation/Object/ObjectAccessorBase.h>
 
@@ -93,6 +100,24 @@ namespace
     return s;
   }
 
+  plStatus WriteTileImage(plStringView sFile, const plImage& image)
+  {
+    const plImageFileFormat* pWriter = plImageFileFormat::GetWriterFormat("dds");
+    if (pWriter == nullptr || !image.IsValid())
+      return plStatus("Terrain requires a valid image and the DDS writer.");
+
+    plDeferredFileWriter file;
+    file.SetOutput(sFile);
+    if (pWriter->WriteImage(file, image, "dds").Failed())
+    {
+      file.Discard();
+      return plStatus(plFmt("Could not encode terrain image '{}'.", sFile));
+    }
+    if (file.CloseAtomically().Failed())
+      return plStatus(plFmt("Could not write terrain image '{}'.", sFile));
+    return plStatus(PL_SUCCESS);
+  }
+
   bool IsTexelCentred(const plDocumentObject* pComponent, plUInt32 uiCells)
   {
     plVec2 vOffset, vSize;
@@ -106,14 +131,22 @@ namespace
 plTerrainTileStore::plTerrainTileStore()
   : m_SingletonRegistrar(this)
 {
+#if __has_include(<ToolsFoundation/Document/DocumentSaveDependencies.h>)
+  plDocumentSaveDependencies::s_Collect.AddEventHandler(plMakeDelegate(&plTerrainTileStore::CollectSaveDependencies, this));
+#else
   plDocument::s_EventsAny.AddEventHandler(plMakeDelegate(&plTerrainTileStore::DocumentEventHandler, this));
+#endif
   plDocumentManager::s_Events.AddEventHandler(plMakeDelegate(&plTerrainTileStore::DocumentManagerEventHandler, this));
 }
 
 plTerrainTileStore::~plTerrainTileStore()
 {
   plDocumentManager::s_Events.RemoveEventHandler(plMakeDelegate(&plTerrainTileStore::DocumentManagerEventHandler, this));
+#if __has_include(<ToolsFoundation/Document/DocumentSaveDependencies.h>)
+  plDocumentSaveDependencies::s_Collect.RemoveEventHandler(plMakeDelegate(&plTerrainTileStore::CollectSaveDependencies, this));
+#else
   plDocument::s_EventsAny.RemoveEventHandler(plMakeDelegate(&plTerrainTileStore::DocumentEventHandler, this));
+#endif
   s_SourceKeys.Clear();
 }
 
@@ -151,12 +184,20 @@ plSharedPtr<plTerrainTileStore::Tile> plTerrainTileStore::GetTile(plGameObjectDo
       return *pExisting;
     }
 
+    if (tile.m_bDirty && tile.m_Data.ComputeHash() != tile.m_uiSourceHash)
+    {
+      s_SourceKeys.Remove(pComponent->GetGuid());
+      out_sProblem = "save or undo the pending terrain edits before changing resolution";
+      return nullptr;
+    }
+
     if (ReadTile(tile, pComponent, out_sProblem).Failed())
     {
       m_Tiles.Remove(pComponent->GetGuid());
       return nullptr;
     }
 
+    tile.m_uiSourceHash = tile.m_Data.ComputeHash();
     tile.m_bDirty = false;
     tile.m_bPreviewed = false;
     return *pExisting;
@@ -171,6 +212,7 @@ plSharedPtr<plTerrainTileStore::Tile> plTerrainTileStore::GetTile(plGameObjectDo
   if (ReadTile(*pTile, pComponent, out_sProblem).Failed())
     return nullptr;
 
+  pTile->m_uiSourceHash = pTile->m_Data.ComputeHash();
   m_Tiles[pTile->m_Component] = pTile;
   s_SourceKeys[pTile->m_Component] = sKey;
   return pTile;
@@ -366,15 +408,19 @@ plStatus plTerrainTileStore::CreateImageDataAsset(plStringView sDdsFile, plStrin
   plObjectAccessorBase* pAccessor = pDocument->GetObjectAccessor();
   pAccessor->StartTransaction("Terrain Tile");
   const plStatus set = pAccessor->SetValueByName(pProperties, "Input", sInput.GetView());
+  if (set.Failed())
+  {
+    pAccessor->CancelTransaction();
+    pDocument->GetDocumentManager()->CloseDocument(pDocument);
+    return set;
+  }
   pAccessor->FinishTransaction();
 
   const plUuid guid = pDocument->GetGuid();
   const plStatus saved = pDocument->SaveDocument();
   pDocument->GetDocumentManager()->CloseDocument(pDocument);
-  plAssetCurator::GetSingleton()->NotifyOfFileChange(sAsset);
-
-  PL_SUCCEED_OR_RETURN(set);
   PL_SUCCEED_OR_RETURN(saved);
+  plAssetCurator::GetSingleton()->NotifyOfFileChange(sAsset);
 
   out_sAssetGuid = GuidToString(guid);
   return plStatus(PL_SUCCESS);
@@ -409,13 +455,12 @@ plStatus plTerrainTileStore::Adopt(Tile& ref_tile, plObjectAccessorBase* pAccess
     plStringBuilder sFile(sFolder, "/", sName, s_sHeightSuffix);
     plImage image;
     ref_tile.m_Data.WriteHeights(image, ref_tile.m_fHeightScale);
-    if (image.SaveTo(sFile).Failed())
-      return plStatus(plFmt("Could not write '{}'", sFile));
+    PL_SUCCEED_OR_RETURN(WriteTileImage(sFile, image));
 
     plString sGuid;
     PL_SUCCEED_OR_RETURN(CreateImageDataAsset(sFile, sGuid));
-    ref_tile.m_sHeightImage = sGuid;
     PL_SUCCEED_OR_RETURN(pAccessor->SetValueByName(pComponent, "HeightImage", sGuid.GetView()));
+    ref_tile.m_sHeightImage = sGuid;
 
     plVec2 vOffset, vSize;
     plTerrainTileData::GetTexelCenteredRect(uiCells, vOffset, vSize);
@@ -428,13 +473,12 @@ plStatus plTerrainTileStore::Adopt(Tile& ref_tile, plObjectAccessorBase* pAccess
     plStringBuilder sFile(sFolder, "/", sName, s_sLayersSuffix);
     plImage image;
     ref_tile.m_Data.WriteLayers(image);
-    if (image.SaveTo(sFile).Failed())
-      return plStatus(plFmt("Could not write '{}'", sFile));
+    PL_SUCCEED_OR_RETURN(WriteTileImage(sFile, image));
 
     plString sGuid;
     PL_SUCCEED_OR_RETURN(CreateImageDataAsset(sFile, sGuid));
-    ref_tile.m_sLayerImage = sGuid;
     PL_SUCCEED_OR_RETURN(pAccessor->SetValueByName(pComponent, "LayerMap", sGuid.GetView()));
+    ref_tile.m_sLayerImage = sGuid;
   }
 
   // the component reads what the store holds; only the next save writes newer edits
@@ -442,82 +486,231 @@ plStatus plTerrainTileStore::Adopt(Tile& ref_tile, plObjectAccessorBase* pAccess
   return plStatus(PL_SUCCESS);
 }
 
-plStatus plTerrainTileStore::SaveTiles(const plDocument* pOwner)
+namespace
 {
-  plStatus result(PL_SUCCESS);
-
-  for (auto it = m_Tiles.GetIterator(); it.IsValid(); ++it)
+  struct SavedTile
   {
-    Tile& tile = *it.Value();
-    if (tile.m_pOwner != pOwner || !tile.m_bDirty)
-      continue;
+    plSharedPtr<plTerrainTileStore::Tile> m_pTile;
+    plTerrainTileData m_Data;
+    float m_fHeightScale = 1;
+    plString m_sHeightAsset;
+    plString m_sLayerAsset;
+  };
 
-    struct Output
+  struct TileOutput
+  {
+    plUInt32 m_uiTile = 0;
+    bool m_bLayers = false;
+    bool m_bHadFile = false;
+    bool m_bKeepBackup = false;
+    plUuid m_Asset;
+    plString m_sPath;
+    plString m_sStage;
+    plString m_sBackup;
+  };
+
+  // Capture only dirty tiles, once per document revision. Neither an undo nor
+  // another brush stroke can change what an outstanding save will write.
+  struct TileBatch : public plRefCounted
+  {
+    plDynamicArray<SavedTile> m_Tiles;
+    plDynamicArray<TileOutput> m_Outputs;
+    plHashSet<plString> m_OutputPaths;
+
+    ~TileBatch()
     {
-      plString m_sAsset;
-      bool m_bLayers;
-    };
-
-    const Output outputs[] = {{tile.m_sHeightImage, false}, {tile.m_sLayerImage, true}};
-    bool bWritten = true;
-
-    for (const Output& output : outputs)
-    {
-      if (output.m_bLayers && !tile.m_Data.HasLayers())
-        continue;
-
-      const plString sFile = GetImageInputFile(output.m_sAsset);
-      if (!IsToolFile(sFile))
+      for (const TileOutput& output : m_Outputs)
       {
-        // a tile edited before its files were made (or after an undo took them away) is written by its next edit
-        plLog::Warning("Terrain tile of '{}' has edits that are not on its own files yet; edit it again to write them.", GuidToString(tile.m_Object));
-        bWritten = false;
-        continue;
+        if (!output.m_sStage.IsEmpty())
+          plOSFile::DeleteFile(output.m_sStage).IgnoreResult();
+        if (!output.m_bKeepBackup && !output.m_sBackup.IsEmpty())
+          plOSFile::DeleteFile(output.m_sBackup).IgnoreResult();
       }
-
-      plImage image;
-      if (output.m_bLayers)
-        tile.m_Data.WriteLayers(image);
-      else
-        tile.m_Data.WriteHeights(image, tile.m_fHeightScale);
-
-      if (image.SaveTo(sFile).Failed())
-      {
-        result = plStatus(plFmt("Could not write '{}'", sFile));
-        bWritten = false;
-        continue;
-      }
-
-      plAssetCurator::GetSingleton()->NotifyOfFileChange(sFile);
-
-      plUuid guid;
-      {
-        auto pSubAsset = plAssetCurator::GetSingleton()->FindSubAsset(output.m_sAsset);
-        if (pSubAsset)
-          guid = pSubAsset->m_Data.m_Guid;
-      }
-
-      // the engine reloads the image; it keeps baking from the preview, which holds the same data
-      if (guid.IsValid())
-        plAssetCurator::GetSingleton()->TransformAsset(guid, plTransformFlags::TriggeredManually | plTransformFlags::ForceTransform);
     }
 
-    if (bWritten)
-      tile.m_bDirty = false;
-  }
+    plStatus Capture(const plDocument* pOwner, const plHashTable<plUuid, plSharedPtr<plTerrainTileStore::Tile>>& tiles)
+    {
+      for (auto it = tiles.GetIterator(); it.IsValid(); ++it)
+      {
+        const auto& tile = *it.Value();
+        if (tile.m_pOwner != pOwner || !tile.m_bDirty)
+          continue;
 
-  return result;
+        const auto* component = pOwner->GetObjectManager()->GetObject(tile.m_Component);
+        if (component != nullptr)
+        {
+          const auto& source = component->GetTypeAccessor();
+          if (source.GetValue("Resolution").ConvertTo<plUInt32>() != tile.m_Data.GetCellsPerSide())
+            return plStatus("Restore the edited terrain resolution and save the pending tile before resizing.");
+          if (source.GetValue("HeightImage").ConvertTo<plString>() != tile.m_sHeightImage ||
+              (tile.m_Data.HasLayers() && source.GetValue("LayerMap").ConvertTo<plString>() != tile.m_sLayerImage))
+            return plStatus("Terrain source references changed. Reopen the terrain tool to refresh them before saving.");
+        }
+
+        const plString sHeight = plTerrainTileStore::GetImageInputFile(tile.m_sHeightImage);
+        if (!plTerrainTileStore::IsToolFile(sHeight) && tile.m_Data.ComputeHash() == tile.m_uiSourceHash)
+          continue; // undo of the first adoption restored the original image
+
+        if (!plMath::IsFinite(tile.m_fHeightScale) || tile.m_fHeightScale <= 0.0f)
+          return plStatus("Set a positive terrain height scale before saving the edited tile.");
+
+        const plUInt32 index = m_Tiles.GetCount();
+        PL_SUCCEED_OR_RETURN(AddOutput(index, tile.m_sHeightImage, sHeight, false));
+        if (tile.m_Data.HasLayers())
+          PL_SUCCEED_OR_RETURN(AddOutput(index, tile.m_sLayerImage, plTerrainTileStore::GetImageInputFile(tile.m_sLayerImage), true));
+
+        auto& snapshot = m_Tiles.ExpandAndGetRef();
+        snapshot.m_pTile = it.Value();
+        snapshot.m_Data = tile.m_Data;
+        snapshot.m_sHeightAsset = tile.m_sHeightImage;
+        snapshot.m_sLayerAsset = tile.m_sLayerImage;
+        snapshot.m_fHeightScale = tile.m_fHeightScale;
+      }
+      return plStatus(PL_SUCCESS);
+    }
+
+    plStatus AddOutput(plUInt32 index, plStringView sAsset, const plString& sFile, bool bLayers)
+    {
+      if (!sFile.IsAbsolutePath() || !plTerrainTileStore::IsToolFile(sFile) || !sFile.EndsWith_NoCase(bLayers ? s_sLayersSuffix : s_sHeightSuffix))
+        return plStatus(plFmt("The edited terrain {} has no writable tile source. Assign a terrain image or undo the edit and retry.", bLayers ? "layer map" : "height map"));
+
+      plStringBuilder path = sFile;
+      path.MakeCleanPath();
+      path.ToLower();
+      if (m_OutputPaths.Insert(path.GetView()))
+        return plStatus(plFmt("Two edited tiles target '{}'. Give each tile its own source.", sFile));
+
+      auto asset = plAssetCurator::GetSingleton()->FindSubAsset(sAsset);
+      if (!asset || !asset->m_Data.m_Guid.IsValid())
+        return plStatus(plFmt("Could not find the terrain image asset for '{}'.", sFile));
+
+      auto& output = m_Outputs.ExpandAndGetRef();
+      output.m_uiTile = index;
+      output.m_bLayers = bLayers;
+      output.m_Asset = asset->m_Data.m_Guid;
+      output.m_sPath = sFile;
+      return plStatus(PL_SUCCESS);
+    }
+
+    plUInt32 Count() const { return m_Outputs.GetCount(); }
+
+    plStatus Stage()
+    {
+      for (TileOutput& output : m_Outputs)
+      {
+        const auto& snapshot = m_Tiles[output.m_uiTile];
+        const plString id = GuidToString(plUuid::MakeUuid());
+        output.m_sStage = plStringBuilder(output.m_sPath, ".", id, ".stage");
+        output.m_sBackup = plStringBuilder(output.m_sPath, ".", id, ".rollback");
+
+        plImage image;
+        if (output.m_bLayers)
+          snapshot.m_Data.WriteLayers(image);
+        else
+          snapshot.m_Data.WriteHeights(image, snapshot.m_fHeightScale);
+
+        PL_SUCCEED_OR_RETURN(WriteTileImage(output.m_sStage, image));
+        output.m_bHadFile = plOSFile::ExistsFile(output.m_sPath);
+        if (output.m_bHadFile && plOSFile::CopyFile(output.m_sPath, output.m_sBackup).Failed())
+          return plStatus(plFmt("Could not preserve the previous terrain file '{}'.", output.m_sPath));
+      }
+      return plStatus(PL_SUCCESS);
+    }
+
+    plStatus Replace(plUInt32 i)
+    {
+      const auto& output = m_Outputs[i];
+      if (plOSFile::AtomicReplaceFile(output.m_sStage, output.m_sPath).Failed())
+        return plStatus(plFmt("Could not replace terrain file '{}'.", output.m_sPath));
+      return plStatus(PL_SUCCESS);
+    }
+
+    plStatus Transform(plUInt32 i)
+    {
+      const auto& output = m_Outputs[i];
+      auto* curator = plAssetCurator::GetSingleton();
+      curator->NotifyOfFileChange(output.m_sPath);
+      const auto status = curator->TransformAsset(output.m_Asset, plTransformFlags::TriggeredManually | plTransformFlags::ForceTransform);
+      if (!status.Succeeded())
+        return plStatus(plFmt("Could not transform terrain file '{}'. {}", output.m_sPath, status.m_sMessage));
+      return plStatus(PL_SUCCESS);
+    }
+
+    plStatus Restore(plUInt32 i)
+    {
+      auto& output = m_Outputs[i];
+      if (!output.m_bHadFile)
+      {
+        if (plOSFile::DeleteFile(output.m_sPath).Failed())
+          return plStatus(plFmt("Could not remove the new terrain file '{}' during recovery.", output.m_sPath));
+      }
+      else if (plOSFile::AtomicReplaceFile(output.m_sBackup, output.m_sPath).Failed())
+      {
+        output.m_bKeepBackup = true;
+        plLog::Error("Could not restore '{}'. The previous contents remain at '{}'.", output.m_sPath, output.m_sBackup);
+        return plStatus(plFmt("Terrain recovery is incomplete. The previous file is at '{}'.", output.m_sBackup));
+      }
+      return plStatus(PL_SUCCESS);
+    }
+
+    void RefreshRestored(plUInt32 i)
+    {
+      const auto& output = m_Outputs[i];
+      if (output.m_bHadFile && !output.m_bKeepBackup)
+        Transform(i).LogFailure();
+      else
+        plAssetCurator::GetSingleton()->NotifyOfFileChange(output.m_sPath);
+    }
+
+    plStatus Commit()
+    {
+      PL_SUCCEED_OR_RETURN(plTerrainEditing::CommitTileFiles(*this));
+      for (auto& saved : m_Tiles)
+      {
+        auto& tile = *saved.m_pTile;
+        if (tile.m_sHeightImage == saved.m_sHeightAsset && tile.m_sLayerImage == saved.m_sLayerAsset && tile.m_fHeightScale == saved.m_fHeightScale)
+        {
+          tile.m_uiSourceHash = saved.m_Data.ComputeHash();
+          tile.m_bDirty = tile.m_Data.ComputeHash() != tile.m_uiSourceHash;
+        }
+      }
+      return plStatus(PL_SUCCESS);
+    }
+  };
+} // namespace
+
+plStatus plTerrainTileStore::SaveTiles(const plDocument* pOwner)
+{
+  TileBatch batch;
+  PL_SUCCEED_OR_RETURN(batch.Capture(pOwner, m_Tiles));
+  return batch.Commit();
 }
 
+#if __has_include(<ToolsFoundation/Document/DocumentSaveDependencies.h>)
+void plTerrainTileStore::CollectSaveDependencies(plDocumentSaveDependencies& ref_save)
+{
+  if (m_Tiles.IsEmpty() || ref_save.m_Status.Failed())
+    return;
+  plSharedPtr<TileBatch> batch = PL_DEFAULT_NEW(TileBatch);
+  ref_save.m_Status = batch->Capture(ref_save.m_pDocument, m_Tiles);
+  if (ref_save.m_Status.Succeeded() && batch->Count() > 0)
+    ref_save.m_Actions.PushBack([batch]() mutable { return batch->Commit(); });
+}
+#else
+// Earlier SDKs only broadcast after saving. Keep dirty edits and report the
+// error there. Returning a failure to Save/Close requires the collection hook.
 void plTerrainTileStore::DocumentEventHandler(const plDocumentEvent& e)
 {
-  if (e.m_Type != plDocumentEvent::Type::DocumentSaved)
+  if (e.m_Type != plDocumentEvent::Type::DocumentSaved || e.m_pDocument->IsModified())
     return;
-
   const plStatus status = SaveTiles(e.m_pDocument);
   if (status.Failed())
-    plLog::Error("Terrain tiles were not saved: {}", status.m_sMessage);
+  {
+    e.m_pDocument->ShowDocumentStatus(plFmt("Terrain tiles were not saved. {}", status.m_sMessage));
+    plLog::Error("Terrain tiles were not saved. {}", status.m_sMessage);
+  }
 }
+#endif
 
 void plTerrainTileStore::DocumentManagerEventHandler(const plDocumentManager::Event& e)
 {
