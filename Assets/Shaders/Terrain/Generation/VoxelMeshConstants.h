@@ -5,7 +5,7 @@
 
 /// Vertex written by the surface nets shaders into the mesh vertex buffer.
 /// Layout must be identical in both HLSL (StructuredBuffer element) and C++ (after readback).
-/// Total size: 56 bytes. Material == 0xFFFFFFFF indicates an inactive (no edge crossing) cell slot.
+/// Total size: 64 bytes. Material == 0xFFFFFFFF indicates an inactive (no edge crossing) cell slot.
 struct PL_SHADER_STRUCT VoxelGpuVertex
 {
   FLOAT3(Position);
@@ -22,7 +22,7 @@ struct PL_SHADER_STRUCT VoxelGpuVertex
 };
 
 /// Atomic counter output by the surface nets face shader.
-/// VertexCount is not stored here; the vertex buffer is pre-indexed at (N-1)³ entries.
+/// VertexCount is not stored here; the vertex buffer is pre-indexed at (N+1)³ entries.
 /// Padded to 16 bytes so sizeof matches alignas(16) PL_SHADER_STRUCT in C++.
 struct PL_SHADER_STRUCT VoxelMeshCounts
 {

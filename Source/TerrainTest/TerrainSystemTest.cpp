@@ -9,6 +9,7 @@ PL_WARNING_DISABLE_MSVC(4100)
 #include <Foundation/Threading/Thread.h>
 #include <RendererCore/RenderWorld/RenderWorld.h>
 #include <TerrainPlugin/TerrainSystem.h>
+#include <TerrainPlugin/VoxelBufferLayout.h>
 PL_WARNING_POP()
 
 PL_CREATE_SIMPLE_TEST_GROUP(TerrainSystem);
@@ -88,4 +89,61 @@ PL_CREATE_SIMPLE_TEST(TerrainSystem, CreateWhileRendering)
   PL_TEST_INT(uiCreated, uiWorlds * uiWaves);
   PL_TEST_BOOL(loop.m_iFrames > 0);
   PL_TEST_BOOL(loop.m_iVisited > 0);
+}
+
+PL_CREATE_SIMPLE_TEST(TerrainSystem, VoxelBufferSizing)
+{
+  using Layout = plVoxelBufferLayout;
+  const plUInt64 budget = Layout::DefaultBudgetMiB * Layout::MiB;
+  PL_TEST_BOOL(Layout::Compute(plTerrainResolution::Res32).Fits(budget));
+  PL_TEST_BOOL(Layout::Compute(plTerrainResolution::Res64).Fits(budget));
+  const auto standard = Layout::Compute(plTerrainResolution::Default);
+  PL_TEST_BOOL(standard.Fits(budget));
+  PL_TEST_INT(standard.GetTotalBytes(), 313331112ull);
+  PL_TEST_BOOL(standard.Fits(standard.GetTotalBytes()));
+  PL_TEST_BOOL(!standard.Fits(standard.GetTotalBytes() - 1));
+
+  const auto large = Layout::Compute(plTerrainResolution::Res256);
+  PL_TEST_BOOL(!large.Fits(budget));
+  PL_TEST_BOOL(large.Fits(2351 * Layout::MiB));
+  PL_TEST_BOOL(!large.Fits(2350 * Layout::MiB));
+  const auto overflow = Layout::Compute(plTerrainResolution::Res512);
+  PL_TEST_INT(overflow.m_uiVertexBytes, 8640364608ull);
+  PL_TEST_INT(overflow.m_uiIndexBytes, 9720410184ull);
+  PL_TEST_BOOL(!overflow.Fits(0xFFFFFFFFFFFFFFFFull));
+  for (plUInt32 bad : {0u, 16u, 33u, 1024u, 0xFFFFFFFFu})
+    PL_TEST_BOOL(!Layout::Compute(bad).Fits(0xFFFFFFFFFFFFFFFFull));
+
+  const auto vertices = standard.m_uiVertexBytes;
+  const auto indices = standard.m_uiIndexBytes;
+  const auto triangles = static_cast<plUInt32>(indices / (3 * sizeof(plUInt32)));
+  PL_TEST_BOOL(standard.FitsReadback(vertices, indices, triangles));
+  PL_TEST_BOOL(standard.FitsReadback(vertices, 0, 0));
+  PL_TEST_BOOL(!standard.FitsReadback(vertices - 1, indices, triangles));
+  PL_TEST_BOOL(!standard.FitsReadback(vertices, indices - 1, triangles));
+  PL_TEST_BOOL(!standard.FitsReadback(vertices, indices, triangles + 1));
+  PL_TEST_BOOL(!standard.FitsReadback(vertices, indices, 0xFFFFFFFFu));
+}
+
+PL_CREATE_SIMPLE_TEST(TerrainSystem, VoxelCollisionReadback)
+{
+  plTerrainData_Voxel volume;
+  volume.m_bDirty = false;
+  volume.m_bCollisionEnabled = true;
+  volume.m_bMeshDataReady = true;
+  volume.m_bCollisionReadbackPending = true;
+  volume.InvalidateCollision();
+  PL_TEST_BOOL(!volume.m_bMeshDataReady);
+  PL_TEST_BOOL(!volume.FinishCollisionReadback(true)); // superseded
+  PL_TEST_BOOL(volume.m_bNeedsCollisionReadback);
+  volume.m_bCollisionReadbackPending = true;
+  PL_TEST_BOOL(!volume.FinishCollisionReadback(false)); // expired
+  PL_TEST_BOOL(volume.m_bNeedsCollisionReadback);
+  volume.m_bCollisionReadbackPending = true;
+  PL_TEST_BOOL(volume.FinishCollisionReadback(true));
+  volume.m_bCollisionReadbackPending = true;
+  volume.m_bCollisionEnabled = false;
+  volume.InvalidateCollision();
+  PL_TEST_BOOL(!volume.FinishCollisionReadback(true));
+  PL_TEST_BOOL(!volume.m_bNeedsCollisionReadback);
 }

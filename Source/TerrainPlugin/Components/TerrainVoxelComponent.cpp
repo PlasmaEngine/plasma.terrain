@@ -47,27 +47,47 @@ PL_END_DYNAMIC_REFLECTED_TYPE;
 plTerrainVoxelComponent::plTerrainVoxelComponent() = default;
 plTerrainVoxelComponent::~plTerrainVoxelComponent() = default;
 
+bool plTerrainVoxelComponent::ReplaceVolume(plEnum<plTerrainResolution> resolution)
+{
+  if (!plTerrainSystem::ValidateVoxelResolution(resolution.GetValue()))
+    return false;
+
+  auto* pSystem = GetWorld()->GetOrCreateModule<plTerrainSystem>();
+  const float fVoxelSize = m_fSize / static_cast<float>(resolution.GetValue());
+  const plUInt32 uiNewIndex = pSystem->CreateVoxelVolume(resolution.GetValue(), fVoxelSize);
+  if (uiNewIndex == plInvalidIndex)
+    return false;
+
+  auto& vol = pSystem->ModifyVoxelVolume(uiNewIndex);
+  vol.m_GlobalTransform = GetOwner()->GetGlobalTransform();
+  vol.m_uiInitialSolid = (m_fFillHeight == -100.0f) ? 0u : 1u;
+  vol.m_fFillHeight = m_fFillHeight;
+  vol.m_Tags = m_Tags;
+
+  if (m_uiVoxelIndex != plInvalidIndex)
+    pSystem->RemoveVoxelVolume(m_uiVoxelIndex);
+
+  m_uiVoxelIndex = uiNewIndex;
+  if (IsSimulationStarted())
+    RefreshCollision();
+  return true;
+}
+
 void plTerrainVoxelComponent::SetResolution(plEnum<plTerrainResolution> eResolution)
 {
-  if (m_eResolution == eResolution)
+  if (m_eResolution == eResolution && (!IsActiveAndInitialized() || m_uiVoxelIndex != plInvalidIndex))
+    return;
+
+  // A live resize must preserve the current mesh and collider on refusal.
+  if (IsActiveAndInitialized())
+  {
+    if (!ReplaceVolume(eResolution))
+      return;
+  }
+  else if (!plTerrainSystem::ValidateVoxelResolution(eResolution.GetValue()))
     return;
 
   m_eResolution = eResolution;
-
-  if (m_uiVoxelIndex != plInvalidIndex)
-  {
-    if (auto* pSystem = GetWorld()->GetModule<plTerrainSystem>())
-    {
-      pSystem->RemoveVoxelVolume(m_uiVoxelIndex);
-      const float fVoxelSize = m_fSize / static_cast<float>(m_eResolution.GetValue());
-      m_uiVoxelIndex = pSystem->CreateVoxelVolume(m_eResolution.GetValue(), fVoxelSize);
-      auto& vol = pSystem->ModifyVoxelVolume(m_uiVoxelIndex);
-      vol.m_GlobalTransform = GetOwner()->GetGlobalTransform();
-      vol.m_uiInitialSolid = (m_fFillHeight == -100.0f) ? 0u : 1u;
-      vol.m_fFillHeight = m_fFillHeight;
-    }
-  }
-
   TriggerLocalBoundsUpdate();
 }
 
@@ -98,6 +118,9 @@ void plTerrainVoxelComponent::SetMaterial(const plMaterialResourceHandle& hMater
 void plTerrainVoxelComponent::SetBaseMaterial(plUInt8 i)
 {
   m_uiBaseMaterial = i;
+
+  if (IsSimulationStarted())
+    RefreshCollision();
 }
 
 void plTerrainVoxelComponent::SetFillHeight(float f)
@@ -119,7 +142,32 @@ void plTerrainVoxelComponent::SetFillHeight(float f)
 
 void plTerrainVoxelComponent::SetEnableCollider(bool bEnable)
 {
+  if (m_bEnableCollider == bEnable)
+    return;
+
   m_bEnableCollider = bEnable;
+  if (!bEnable)
+    DestroyCollider();
+  if (IsSimulationStarted())
+    RefreshCollision();
+}
+
+void plTerrainVoxelComponent::RefreshCollision()
+{
+  if (m_uiVoxelIndex != plInvalidIndex)
+  {
+    if (auto* pSystem = GetWorld()->GetModule<plTerrainSystem>())
+      pSystem->SetNeedsCollisionReadback(m_uiVoxelIndex, m_bEnableCollider);
+  }
+}
+
+void plTerrainVoxelComponent::DestroyCollider()
+{
+  if (!m_hColliderObject.IsInvalidated())
+  {
+    GetWorld()->DeleteObjectDelayed(m_hColliderObject);
+    m_hColliderObject.Invalidate();
+  }
 }
 
 void plTerrainVoxelComponent::Reflection_SetTag(const char* szTagName)
@@ -173,6 +221,9 @@ void plTerrainVoxelComponent::Surfaces_SetValue(plUInt32 uiIndex, plString sValu
     m_Surfaces[uiIndex] = plResourceManager::LoadResource<plSurfaceResource>(sValue);
   else
     m_Surfaces[uiIndex].Invalidate();
+
+  if (IsSimulationStarted())
+    RefreshCollision();
 }
 
 void plTerrainVoxelComponent::Surfaces_Insert(plUInt32 uiIndex, plString sValue)
@@ -181,11 +232,17 @@ void plTerrainVoxelComponent::Surfaces_Insert(plUInt32 uiIndex, plString sValue)
   if (!sValue.IsEmpty())
     hSurface = plResourceManager::LoadResource<plSurfaceResource>(sValue);
   m_Surfaces.InsertAt(uiIndex, hSurface);
+
+  if (IsSimulationStarted())
+    RefreshCollision();
 }
 
 void plTerrainVoxelComponent::Surfaces_Remove(plUInt32 uiIndex)
 {
   m_Surfaces.RemoveAtAndCopy(uiIndex);
+
+  if (IsSimulationStarted())
+    RefreshCollision();
 }
 
 void plTerrainVoxelComponent::SerializeComponent(plWorldWriter& inout_stream) const
@@ -209,7 +266,6 @@ void plTerrainVoxelComponent::SerializeComponent(plWorldWriter& inout_stream) co
 void plTerrainVoxelComponent::DeserializeComponent(plWorldReader& inout_stream)
 {
   SUPER::DeserializeComponent(inout_stream);
-  const plUInt32 uiVersion = inout_stream.GetComponentTypeVersion(GetStaticRTTI());
   auto& s = inout_stream.GetStream();
   s >> m_hMaterial;
   plUInt16 uiRes = 0;
@@ -234,15 +290,7 @@ void plTerrainVoxelComponent::OnActivated()
 
   GetOwner()->EnableStaticTransformChangesNotifications();
 
-  auto* pSystem = GetWorld()->GetOrCreateModule<plTerrainSystem>();
-  const float fVoxelSize = m_fSize / static_cast<float>(m_eResolution.GetValue());
-  m_uiVoxelIndex = pSystem->CreateVoxelVolume(m_eResolution.GetValue(), fVoxelSize);
-  auto& vol = pSystem->ModifyVoxelVolume(m_uiVoxelIndex);
-  vol.m_GlobalTransform = GetOwner()->GetGlobalTransform();
-  vol.m_uiInitialSolid = (m_fFillHeight == -100.0f) ? 0u : 1u;
-  vol.m_fFillHeight = m_fFillHeight;
-  vol.m_Tags = m_Tags;
-
+  ReplaceVolume(m_eResolution);
   TriggerLocalBoundsUpdate();
 }
 
@@ -250,22 +298,18 @@ void plTerrainVoxelComponent::OnSimulationStarted()
 {
   SUPER::OnSimulationStarted();
 
-  auto* pSystem = GetWorld()->GetOrCreateModule<plTerrainSystem>();
-  pSystem->SetNeedsCollisionReadback(m_uiVoxelIndex, m_bEnableCollider);
+  RefreshCollision();
 }
 
 void plTerrainVoxelComponent::OnDeactivated()
 {
-  if (auto* pSystem = GetWorld()->GetModule<plTerrainSystem>())
+  if (m_uiVoxelIndex != plInvalidIndex)
   {
-    pSystem->RemoveVoxelVolume(m_uiVoxelIndex);
+    if (auto* pSystem = GetWorld()->GetModule<plTerrainSystem>())
+      pSystem->RemoveVoxelVolume(m_uiVoxelIndex);
   }
 
-  if (!m_hColliderObject.IsInvalidated())
-  {
-    GetWorld()->DeleteObjectDelayed(m_hColliderObject);
-    m_hColliderObject.Invalidate();
-  }
+  DestroyCollider();
 
   if (auto* pRDM = GetWorld()->GetModule<plRenderDataManager>())
   {
@@ -306,17 +350,20 @@ void plTerrainVoxelComponent::UpdateVoxelMesh()
 
   // Rendering path is fully GPU-driven via indirect draw — nothing to poll here.
   // Collision path: triggered on demand via SetNeedsCollisionReadback, not every frame.
-  if (pSystem->IsVoxelMeshDataReady(m_uiVoxelIndex))
+  if (m_bEnableCollider && pSystem->IsVoxelMeshDataReady(m_uiVoxelIndex))
   {
     auto* pPhysics = GetWorld()->GetModule<plPhysicsWorldModuleInterface>();
-    if (pPhysics != nullptr)
+    if (pPhysics == nullptr)
+      return;
+
     {
       const plArrayPtr<const VoxelGpuVertex> cpuVerts = pSystem->GetCpuMeshVertices(m_uiVoxelIndex);
       const plArrayPtr<const plUInt32> cpuIdxs = pSystem->GetCpuMeshIndices(m_uiVoxelIndex);
       const plUInt32 uiVertCount = pSystem->GetCpuMeshVertexCount(m_uiVoxelIndex);
       const plUInt32 uiTriCount = pSystem->GetCpuMeshPrimitiveCount(m_uiVoxelIndex);
 
-      if (uiVertCount > 0 && uiTriCount > 0)
+      const plVec3 vScale = GetOwner()->GetGlobalScaling();
+      if (uiVertCount > 0 && uiTriCount > 0 && vScale.IsValid() && vScale.x != 0 && vScale.y != 0 && vScale.z != 0)
       {
         plGameObject* pColliderObject = nullptr;
         if (!GetWorld()->TryGetObject(m_hColliderObject, pColliderObject))
@@ -327,22 +374,31 @@ void plTerrainVoxelComponent::UpdateVoxelMesh()
           m_hColliderObject = GetWorld()->CreateObject(objDesc, pColliderObject);
         }
 
+        // The static body takes position and rotation from its owner. Bake the
+        // terrain scale into the shape exactly once, including mirrored axes.
+        pColliderObject->SetGlobalScaling(plVec3(1.0f));
         plPhysicsWorldModuleInterface::TriangleMeshColliderData data;
 
         data.m_Vertices.SetCountUninitialized(uiVertCount);
         for (plUInt32 i = 0; i < uiVertCount; ++i)
         {
-          data.m_Vertices[i] = cpuVerts[i].Position;
+          data.m_Vertices[i] = cpuVerts[i].Position.CompMul(vScale);
         }
 
         const plUInt32 uiIdxCount = uiTriCount * 3;
         data.m_Indices.SetCountUninitialized(uiIdxCount);
         plMemoryUtils::Copy(data.m_Indices.GetData(), cpuIdxs.GetPtr(), uiIdxCount);
 
+        if ((vScale.x < 0.0f) ^ (vScale.y < 0.0f) ^ (vScale.z < 0.0f))
+        {
+          for (plUInt32 i = 0; i < uiIdxCount; i += 3)
+            plMath::Swap(data.m_Indices[i + 1], data.m_Indices[i + 2]);
+        }
+
         if (!m_Surfaces.IsEmpty())
         {
           data.m_Surfaces = m_Surfaces;
-          const plUInt8 uiFallback = m_uiBaseMaterial;
+          const plUInt8 uiFallback = m_uiBaseMaterial < m_Surfaces.GetCount() ? m_uiBaseMaterial : 0;
           data.m_TriangleMaterials.SetCountUninitialized(uiTriCount);
 
           for (plUInt32 tri = 0; tri < uiTriCount; ++tri)
