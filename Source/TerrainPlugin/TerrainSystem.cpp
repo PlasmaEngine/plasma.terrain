@@ -165,23 +165,8 @@ void plTerrainSystem::Deinitialize()
   DestroyPublishedResources();
 
   plGALDevice* pDevice = plGALDevice::GetDefaultDevice();
-  for (auto& patch : m_Patches)
-  {
-    if (!patch.m_hBakedHeights.IsInvalidated())
-    {
-      pDevice->DestroyBuffer(patch.m_hBakedHeights);
-    }
-
-    if (!patch.m_hBakedNormals.IsInvalidated())
-    {
-      pDevice->DestroyBuffer(patch.m_hBakedNormals);
-    }
-
-    if (!patch.m_hBakedMask.IsInvalidated())
-    {
-      pDevice->DestroyBuffer(patch.m_hBakedMask);
-    }
-  }
+  for (plUInt32 i = 0; i < m_Patches.GetCount(); ++i)
+    InternalRemoveHeightfield(i);
   m_Patches.Clear();
 
   for (auto& vol : m_VoxelVolumes)
@@ -213,6 +198,14 @@ void plTerrainSystem::Deinitialize()
 plUInt32 plTerrainSystem::CreateHeightfield(plUInt32 uiCellsPerSide)
 {
   PL_PROFILE_SCOPE("CreateHeightfield");
+
+  if (uiCellsPerSide < 32 || uiCellsPerSide > 512 || (uiCellsPerSide & (uiCellsPerSide - 1)) != 0 || !plGALDevice::HasDefaultDevice())
+  {
+    plLog::Error("Cannot create a terrain heightfield with {} cells. A rendering device and a supported resolution are required.", uiCellsPerSide);
+    return plInvalidIndex;
+  }
+
+  PL_LOCK(m_Mutex);
 
   // Find a free slot first
   plUInt32 uiIndex = plInvalidIndex;
@@ -276,6 +269,13 @@ plUInt32 plTerrainSystem::CreateHeightfield(plUInt32 uiCellsPerSide)
 
   patch.m_hBakedMask = plGALDevice::GetDefaultDevice()->CreateBuffer(maskDesc);
 
+  if (patch.m_hBakedHeights.IsInvalidated() || patch.m_hBakedNormals.IsInvalidated() || patch.m_hBakedMask.IsInvalidated())
+  {
+    InternalRemoveHeightfield(uiIndex);
+    plLog::Error("Failed to allocate the heightfield buffers for {} cells.", uiCellsPerSide);
+    return plInvalidIndex;
+  }
+
   patch.m_pHeightReadback = PL_DEFAULT_NEW(plGALReadbackBufferHelper);
   patch.m_pMaskReadback = PL_DEFAULT_NEW(plGALReadbackBufferHelper);
 
@@ -285,16 +285,18 @@ plUInt32 plTerrainSystem::CreateHeightfield(plUInt32 uiCellsPerSide)
 void plTerrainSystem::RemoveHeightfield(plUInt32& uiIdx)
 {
   PL_LOCK(m_Mutex);
-  m_QueuedHeightfieldsToDelete.PushBack(uiIdx);
+  if (uiIdx < m_Patches.GetCount() && m_Patches[uiIdx].m_bInUse)
+    m_QueuedHeightfieldsToDelete.Queue(uiIdx);
+  else
+    uiIdx = plInvalidIndex;
 }
 
-void plTerrainSystem::InternalRemoveHeightfield(plUInt32& uiIdx)
+void plTerrainSystem::InternalRemoveHeightfield(plUInt32 uiIdx)
 {
-  if (uiIdx == plInvalidIndex)
+  if (uiIdx >= m_Patches.GetCount() || !m_Patches[uiIdx].m_bInUse)
     return;
 
   auto& data = m_Patches[uiIdx];
-  uiIdx = plInvalidIndex;
 
   // the patches around it read their border rings from it; they fall back to their own edge now
   for (plUInt32 uiNeighbour : data.m_BorderNeighbours)
@@ -303,44 +305,17 @@ void plTerrainSystem::InternalRemoveHeightfield(plUInt32& uiIdx)
       m_Patches[uiNeighbour].m_bDirty = true;
   }
 
-  data.m_BorderNeighbours.Clear();
-  data.m_Source = plTerrainTileData();
-  data.m_bSourceOverride = false;
-  data.m_uiSourceKey = 0;
-
-  if (!data.m_hBakedHeights.IsInvalidated())
+  for (plGALBufferHandle hBuffer : {data.m_hBakedHeights, data.m_hBakedNormals, data.m_hBakedMask})
   {
-    plGALDevice::GetDefaultDevice()->DestroyBuffer(data.m_hBakedHeights);
-    data.m_hBakedHeights.Invalidate();
+    if (!hBuffer.IsInvalidated())
+      plGALDevice::GetDefaultDevice()->DestroyBuffer(hBuffer);
   }
-
-  if (!data.m_hBakedNormals.IsInvalidated())
-  {
-    plGALDevice::GetDefaultDevice()->DestroyBuffer(data.m_hBakedNormals);
-    data.m_hBakedNormals.Invalidate();
-  }
-
-  if (!data.m_hBakedMask.IsInvalidated())
-  {
-    plGALDevice::GetDefaultDevice()->DestroyBuffer(data.m_hBakedMask);
-    data.m_hBakedMask.Invalidate();
-  }
-
-  data.m_MaskData.Clear();
-  data.m_CpuBakedHeights.Clear();
-  data.m_CpuDominantMaterialIndices.Clear();
-
   PL_DEFAULT_DELETE(data.m_pHeightReadback);
   PL_DEFAULT_DELETE(data.m_pMaskReadback);
 
-  data.m_bInUse = false;
-  data.m_bPublishDirty = true;
-  data.m_hMaterial.Invalidate();
+  // Reset the complete slot, including images, tags, overlap hash and editor state.
+  data = plTerrainData_Heightfield();
   m_bPublishedTableDirty = true;
-  data.m_bNeedsColliderReadback = false;
-  data.m_bReadbackPending = false;
-  data.m_bColliderDataReady = false;
-  data.m_bColliderUpToDate = false;
 }
 
 plTerrainData_Heightfield& plTerrainSystem::ModifyHeightfield(plUInt32 uiIdx)
@@ -349,6 +324,7 @@ plTerrainData_Heightfield& plTerrainSystem::ModifyHeightfield(plUInt32 uiIdx)
 
   auto& data = m_Patches[uiIdx];
   data.m_bDirty = true;
+  data.InvalidateCollider();
   return data;
 }
 
@@ -481,6 +457,11 @@ void plTerrainSystem::PublishTerrain()
     atlasDesc.m_bAllowUAV = true;
     atlasDesc.m_ResourceAccess.m_bImmutable = false;
     m_hPublishedAtlas = pDevice->CreateTexture(atlasDesc);
+    if (m_hPublishedAtlas.IsInvalidated())
+    {
+      DestroyPublishedResources();
+      return;
+    }
     pDevice->GetTexture(m_hPublishedAtlas)->SetDebugName("TerrainAtlas");
 
     plGALTextureCreationDescription tableDesc;
@@ -491,12 +472,22 @@ void plTerrainSystem::PublishTerrain()
     tableDesc.m_bAllowShaderResourceView = true;
     tableDesc.m_ResourceAccess.m_bImmutable = false;
     m_hPublishedTable = pDevice->CreateTexture(tableDesc);
+    if (m_hPublishedTable.IsInvalidated())
+    {
+      DestroyPublishedResources();
+      return;
+    }
     pDevice->GetTexture(m_hPublishedTable)->SetDebugName("TerrainTable");
 
     plGALTextureCreationDescription layerDesc = tableDesc;
     layerDesc.m_uiWidth = TERRAIN_MAX_LAYERS;
     layerDesc.m_uiHeight = 1;
     m_hPublishedLayerTable = pDevice->CreateTexture(layerDesc);
+    if (m_hPublishedLayerTable.IsInvalidated())
+    {
+      DestroyPublishedResources();
+      return;
+    }
     pDevice->GetTexture(m_hPublishedLayerTable)->SetDebugName("TerrainLayerTable");
 
     m_uiPublishedAtlasSize = uiAtlasSize;
@@ -584,7 +575,8 @@ void plTerrainSystem::PublishTerrain()
       bindGroup.BindTexture("TerrainAtlasOutput", m_hPublishedAtlas);
 
       const plUInt32 uiGroups = (constants.VertexCount + 15) / 16;
-      pRenderContext->Dispatch(uiGroups, uiGroups, 1).AssertSuccess();
+      if (pRenderContext->Dispatch(uiGroups, uiGroups, 1).Failed())
+        continue; // keep this slot unpublished and retry on the next frame
 
       patch.m_bPublishDirty = false;
     }
@@ -957,25 +949,27 @@ void plTerrainSystem::OnRenderEvent(const plRenderWorldRenderEvent& e)
   if (e.m_Type != plRenderWorldRenderEvent::Type::BeginRender)
     return;
 
-  // the lock is held through the updates: a world update on the update task cannot remove a system while it is published
+  // Keep the registry stable through the final binding swap. A world retiring
+  // after its update must not reappear with handles it has already destroyed.
+  PL_LOCK(s_TerrainSystemsMutex);
   plHybridArray<plTerrainFrameBindings, 4> bindings;
-  ForEachTerrainSystem([&](plTerrainSystem& ref_terrain)
-    {
-      ref_terrain.UpdateTerrain();
-      ref_terrain.PublishTerrain();
+  for (plTerrainSystem* pTerrain : s_TerrainSystems)
+  {
+    pTerrain->UpdateTerrain();
+    pTerrain->PublishTerrain();
 
-      if (ref_terrain.m_hPublishedTable.IsInvalidated())
-        return;
+    if (pTerrain->m_hPublishedTable.IsInvalidated())
+      continue;
 
-      plTerrainFrameBindings& entry = bindings.ExpandAndGetRef();
-      entry.m_uiWorldIndex = ref_terrain.GetWorld()->GetIndex();
-      entry.m_hTable = ref_terrain.m_hPublishedTable;
-      entry.m_hAtlas = ref_terrain.m_hPublishedAtlas;
-      entry.m_hLayerTable = ref_terrain.m_hPublishedLayerTable;
-      entry.m_hLayerBase = ref_terrain.m_hPublishedLayerBase;
-      entry.m_hLayerNormal = ref_terrain.m_hPublishedLayerNormal;
-      entry.m_hLayerORM = ref_terrain.m_hPublishedLayerORM;
-    });
+    plTerrainFrameBindings& entry = bindings.ExpandAndGetRef();
+    entry.m_uiWorldIndex = pTerrain->GetWorld()->GetIndex();
+    entry.m_hTable = pTerrain->m_hPublishedTable;
+    entry.m_hAtlas = pTerrain->m_hPublishedAtlas;
+    entry.m_hLayerTable = pTerrain->m_hPublishedLayerTable;
+    entry.m_hLayerBase = pTerrain->m_hPublishedLayerBase;
+    entry.m_hLayerNormal = pTerrain->m_hPublishedLayerNormal;
+    entry.m_hLayerORM = pTerrain->m_hPublishedLayerORM;
+  }
 
   // GAL resources are created here on the main thread, not lazily on a recording thread
   GetEmptyTerrainTable();
@@ -1010,7 +1004,7 @@ void plTerrainSystem::UpdateTerrain()
     }
 
     // A readback is needed when requested, not yet in flight, data not ready, and collider not already current.
-    if (patch.m_bNeedsColliderReadback && !patch.m_bReadbackPending && !patch.m_bColliderDataReady && !patch.m_bColliderUpToDate)
+    if (patch.NeedsColliderCopy())
     {
       bAnyReadbackNeeded = true;
     }
@@ -1068,17 +1062,13 @@ void plTerrainSystem::UpdateTerrain()
     }
 
     if (bShouldBake)
-    {
-      // Re-bake; readback is triggered inside UpdateHeightfield if needed.
       UpdateHeightfield(i, pRenderContext, pDevice, pCommandEncoder);
-    }
-    else if (patch.m_bNeedsColliderReadback && !patch.m_bReadbackPending && !patch.m_bColliderDataReady && !patch.m_bColliderUpToDate)
+
+    // A pending copy must retire before we reuse either helper.
+    if (patch.NeedsColliderCopy())
     {
-      // Terrain is already clean but a collider readback was requested (e.g. collider enabled after bake).
-      // Issue a standalone readback without re-baking.
       patch.m_pHeightReadback->ReadbackBuffer(*pCommandEncoder, patch.m_hBakedHeights);
-      if (patch.m_pMaskReadback != nullptr)
-        patch.m_pMaskReadback->ReadbackBuffer(*pCommandEncoder, patch.m_hBakedMask);
+      patch.m_pMaskReadback->ReadbackBuffer(*pCommandEncoder, patch.m_hBakedMask);
       patch.m_bReadbackPending = true;
       patch.m_bColliderDataReady = false;
     }
@@ -1260,6 +1250,8 @@ plGALBufferHandle plTerrainSystem::CreateBrushBuffer(plDynamicArray<TerrainBrush
   brushDesc.m_ResourceAccess.m_bImmutable = false;
 
   plGALBufferHandle hBrushBuffer = pDevice->CreateBuffer(brushDesc);
+  if (hBrushBuffer.IsInvalidated())
+    return hBrushBuffer;
   pCommandEncoder->UpdateBuffer(hBrushBuffer, 0, plArrayPtr<const plUInt8>(reinterpret_cast<const plUInt8*>(brushes.GetData()), brushes.GetCount() * sizeof(TerrainBrushData)), plGALUpdateMode::AheadOfTime);
 
   return hBrushBuffer;
@@ -1271,14 +1263,20 @@ void plTerrainSystem::UpdateHeightfield(plUInt32 uiIndex, plRenderContext* pRend
 
   auto& patch = m_Patches[uiIndex];
 
-  // Terrain is being re-baked; any previously built collider is now stale.
-  patch.m_bColliderUpToDate = false;
+  // Brush changes can start a bake without first marking this patch dirty.
+  patch.m_bDirty = true;
+  patch.InvalidateCollider();
 
   plHybridArray<TerrainBrushData, 16> brushCPUData;
   FindOverlappingBrushes(patch, brushCPUData);
   const plUInt32 uiNumBrushes = brushCPUData.GetCount();
 
   auto hBrushBuffer = CreateBrushBuffer(brushCPUData, pDevice, pCommandEncoder);
+  if (hBrushBuffer.IsInvalidated())
+  {
+    patch.m_bDirty = true;
+    return;
+  }
 
   // The stored grid: the patch's source plus 4 rings read from the neighbouring patches (or its own edge repeated).
   const plUInt32 S = patch.m_uiCellsPerSide + 9;
@@ -1316,6 +1314,10 @@ void plTerrainSystem::UpdateHeightfield(plUInt32 uiIndex, plRenderContext* pRend
   srcDesc.m_ResourceAccess.m_bImmutable = false;
 
   plGALBufferHandle hSourceBuffer = pDevice->CreateBuffer(srcDesc);
+  PL_SCOPE_EXIT(pDevice->DestroyBuffer(hBrushBuffer));
+  if (hSourceBuffer.IsInvalidated())
+    return;
+  PL_SCOPE_EXIT(pDevice->DestroyBuffer(hSourceBuffer));
 
   pCommandEncoder->UpdateBuffer(hSourceBuffer, 0, plArrayPtr<const plUInt8>(reinterpret_cast<const plUInt8*>(srcHeights.GetData()), srcHeights.GetCount() * sizeof(float)),
     plGALUpdateMode::AheadOfTime);
@@ -1328,6 +1330,9 @@ void plTerrainSystem::UpdateHeightfield(plUInt32 uiIndex, plRenderContext* pRend
   srcMaskDesc.m_ResourceAccess.m_bImmutable = false;
 
   plGALBufferHandle hSourceMask = pDevice->CreateBuffer(srcMaskDesc);
+  if (hSourceMask.IsInvalidated())
+    return;
+  PL_SCOPE_EXIT(pDevice->DestroyBuffer(hSourceMask));
   pCommandEncoder->UpdateBuffer(hSourceMask, 0, plArrayPtr<const plUInt8>(reinterpret_cast<const plUInt8*>(sourceMask.GetPtr()), sourceMask.GetCount() * sizeof(plUInt64)),
     plGALUpdateMode::AheadOfTime);
 
@@ -1358,7 +1363,8 @@ void plTerrainSystem::UpdateHeightfield(plUInt32 uiIndex, plRenderContext* pRend
     bindGroup.BindBuffer("BakedMask", patch.m_hBakedMask);
     bindGroup.BindBuffer("Brushes", hBrushBuffer);
 
-    pRenderContext->Dispatch(uiGroups, uiGroups, 1).AssertSuccess();
+    if (pRenderContext->Dispatch(uiGroups, uiGroups, 1).Failed())
+      return;
   }
 
   // Pass 2: derive normals from BakedHeights (SRV) into BakedNormals (UAV).
@@ -1375,13 +1381,9 @@ void plTerrainSystem::UpdateHeightfield(plUInt32 uiIndex, plRenderContext* pRend
     bindGroup.BindBuffer("BakedHeights", patch.m_hBakedHeights);
     bindGroup.BindBuffer("BakedNormals", patch.m_hBakedNormals);
 
-    pRenderContext->Dispatch(uiGroups, uiGroups, 1).AssertSuccess();
+    if (pRenderContext->Dispatch(uiGroups, uiGroups, 1).Failed())
+      return;
   }
-
-  // Free transient buffers after commands are recorded
-  pDevice->DestroyBuffer(hSourceBuffer);
-  pDevice->DestroyBuffer(hSourceMask);
-  pDevice->DestroyBuffer(hBrushBuffer);
 
   patch.m_bDirty = false;
   patch.m_bPublishDirty = true;
@@ -1402,21 +1404,12 @@ void plTerrainSystem::UpdateHeightfield(plUInt32 uiIndex, plRenderContext* pRend
 
     plVirtualShadowPool::InvalidateStaticCasters(GetWorld(), worldBox);
   }
-
-  if (patch.m_bNeedsColliderReadback && patch.m_pHeightReadback != nullptr)
-  {
-    patch.m_pHeightReadback->ReadbackBuffer(*pCommandEncoder, patch.m_hBakedHeights);
-    if (patch.m_pMaskReadback != nullptr)
-      patch.m_pMaskReadback->ReadbackBuffer(*pCommandEncoder, patch.m_hBakedMask);
-    patch.m_bReadbackPending = true;
-    patch.m_bColliderDataReady = false;
-  }
 }
 
 void plTerrainSystem::SetNeedsColliderReadback(plUInt32 uiPatchIndex, bool bEnable)
 {
   if (uiPatchIndex < m_Patches.GetCount())
-    m_Patches[uiPatchIndex].m_bNeedsColliderReadback = bEnable;
+    m_Patches[uiPatchIndex].SetColliderEnabled(bEnable);
 }
 
 bool plTerrainSystem::IsColliderDataReady(plUInt32 uiPatchIndex) const
@@ -1454,75 +1447,38 @@ void plTerrainSystem::ProcessPendingHeightfieldReadbacks()
     if (!patch.m_bInUse || !patch.m_bReadbackPending || patch.m_pHeightReadback == nullptr)
       continue;
 
-    const plEnum<plGALAsyncResult> heightResult = patch.m_pHeightReadback->GetReadbackResult(plTime::MakeZero());
-    if (heightResult == plGALAsyncResult::Expired)
-    {
-      // GPU result was not consumed in time; will re-issue on next dirty bake.
-      patch.m_bReadbackPending = false;
+    const auto heights = patch.m_pHeightReadback->GetReadbackResult(plTime::MakeZero());
+    const auto masks = patch.m_pMaskReadback->GetReadbackResult(plTime::MakeZero());
+    if (heights == plGALAsyncResult::Pending || masks == plGALAsyncResult::Pending)
       continue;
-    }
-    if (heightResult != plGALAsyncResult::Ready)
+    if (!patch.FinishColliderCopy(heights == plGALAsyncResult::Ready && masks == plGALAsyncResult::Ready))
       continue;
-
-    // Also check mask readback if present; if not yet ready, wait.
-    if (patch.m_pMaskReadback != nullptr)
-    {
-      const plEnum<plGALAsyncResult> maskResult = patch.m_pMaskReadback->GetReadbackResult(plTime::MakeZero());
-      if (maskResult == plGALAsyncResult::Expired)
-      {
-        patch.m_bReadbackPending = false;
-        continue;
-      }
-      if (maskResult != plGALAsyncResult::Ready)
-        continue;
-    }
 
     PL_PROFILE_SCOPE("HeightfieldReadback");
 
-    const plUInt32 C = patch.m_uiCellsPerSide;
-    const plUInt32 S = C + 9; // stored stride including 4-vertex border on each side
-    // Jolt requires a vertex count that is a multiple of 4; pad render vertex count (C+1) up to the next multiple.
-    const plUInt32 uiJoltN = ((C + 1) + 3u) & ~3u;
+    plArrayPtr<const plUInt8> heightBytes, maskBytes;
+    auto heightLock = patch.m_pHeightReadback->LockBuffer(heightBytes);
+    auto maskLock = patch.m_pMaskReadback->LockBuffer(maskBytes);
+    const plHeightfieldCollisionGrid grid(patch.m_uiCellsPerSide);
+    if (!heightLock || !maskLock || !grid.HasCompleteReadback(heightBytes.GetCount(), maskBytes.GetCount()))
+      continue;
 
-    // Process height data.
+    // Copy only after both locks succeeded. A failed pair leaves the previous
+    // mesh intact and NeedsColliderCopy() arms a retry on the clean patch.
+    const auto* pHeights = reinterpret_cast<const float*>(heightBytes.GetPtr());
+    const auto* pMasks = reinterpret_cast<const plUInt32*>(maskBytes.GetPtr());
+    const plUInt32 S = patch.m_uiCellsPerSide + 9;
+    const plUInt32 N = grid.m_uiSide;
+    patch.m_CpuBakedHeights.SetCountUninitialized(N * N);
+    patch.m_CpuDominantMaterialIndices.SetCountUninitialized(N * N);
+    for (plUInt32 row = 0; row < N; ++row)
     {
-      plArrayPtr<const plUInt8> rawMemory;
-      auto lock = patch.m_pHeightReadback->LockBuffer(rawMemory);
-      if (!lock)
-        continue;
-
-      const float* pStoredHeights = reinterpret_cast<const float*>(rawMemory.GetPtr());
-      patch.m_CpuBakedHeights.SetCountUninitialized(uiJoltN * uiJoltN);
-      for (plUInt32 row = 0; row < uiJoltN; ++row)
-      {
-        plMemoryUtils::Copy(patch.m_CpuBakedHeights.GetData() + row * uiJoltN, pStoredHeights + (4 + row) * S + 4, uiJoltN);
-      }
+      const plUInt32 offset = (row + 4) * S + 4;
+      plMemoryUtils::Copy(patch.m_CpuBakedHeights.GetData() + row * N, pHeights + offset, N);
+      for (plUInt32 col = 0; col < N; ++col)
+        patch.m_CpuDominantMaterialIndices[row * N + col] = static_cast<plUInt8>(pMasks[(offset + col) * 2] & 0xFFu);
     }
 
-    // Process mask data: extract dominant material index (slot 0 of sorted mask) per physics vertex.
-    if (patch.m_pMaskReadback != nullptr)
-    {
-      plArrayPtr<const plUInt8> rawMemory;
-      auto lock = patch.m_pMaskReadback->LockBuffer(rawMemory);
-      if (lock)
-      {
-        const plUInt32* pStoredMask = reinterpret_cast<const plUInt32*>(rawMemory.GetPtr());
-        // Each vertex is 2 uints (uint2); the dominant index is bits [7:0] of the first uint.
-        patch.m_CpuDominantMaterialIndices.SetCountUninitialized(uiJoltN * uiJoltN);
-        for (plUInt32 row = 0; row < uiJoltN; ++row)
-        {
-          for (plUInt32 col = 0; col < uiJoltN; ++col)
-          {
-            const plUInt32 storedIdx = (4 + row) * S + (4 + col);
-            // uint2 is stored as 2 consecutive uint32s; first uint's low byte = dominant material index.
-            const plUInt8 dominantIdx = static_cast<plUInt8>(pStoredMask[storedIdx * 2] & 0xFFu);
-            patch.m_CpuDominantMaterialIndices[row * uiJoltN + col] = dominantIdx;
-          }
-        }
-      }
-    }
-
-    patch.m_bReadbackPending = false;
     patch.m_bColliderDataReady = true;
   }
 }
@@ -2088,11 +2044,7 @@ void plTerrainSystem::FrameCleanup()
 {
   PL_LOCK(m_Mutex);
 
-  for (plUInt32 idx : m_QueuedHeightfieldsToDelete)
-  {
-    RemoveHeightfield(idx);
-  }
-  m_QueuedHeightfieldsToDelete.Clear();
+  m_QueuedHeightfieldsToDelete.Drain([this](plUInt32 idx) { InternalRemoveHeightfield(idx); });
 
   for (plUInt32 idx : m_QueuedVoxelVolumesToDelete)
   {

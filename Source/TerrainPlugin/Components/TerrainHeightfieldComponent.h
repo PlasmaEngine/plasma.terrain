@@ -134,6 +134,8 @@ public:
   ///@}
 
 private:
+  bool ReplaceHeightfield(plEnum<plTerrainResolution> resolution);
+  void InvalidateSurfaceMapping();
   void DestroyColliderObject();
 
   plUInt32 m_uiHeightfieldIndex = plInvalidIndex;
