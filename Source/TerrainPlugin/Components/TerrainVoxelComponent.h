@@ -100,6 +100,10 @@ public:
   void UpdateVoxelMesh();
 
 private:
+  bool ReplaceVolume(plEnum<plTerrainResolution> resolution);
+  void RefreshCollision();
+  void DestroyCollider();
+
   plUInt32 m_uiVoxelIndex = plInvalidIndex;
   plEnum<plTerrainResolution> m_eResolution;
   bool m_bEnableCollider = true;

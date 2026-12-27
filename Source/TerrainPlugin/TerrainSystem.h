@@ -175,8 +175,29 @@ struct plTerrainData_Voxel
   float m_fFillHeight = 0.0f;
   bool m_bMeshDataReady = false;          ///< Set when collision readback (vertex+index+counts) is complete and physics needs rebuild.
   bool m_bGpuMeshReady = false;           ///< CPU-side flag: set true after the first bake's dispatches were submitted. Indirect rendering can begin — the args buffer is GPU-filled by the same submission.
-  bool m_bNeedsCollisionReadback = false; ///< Component sets this to request a full vertex+index readback for collision.
+  bool m_bCollisionEnabled = false;
+  bool m_bDiscardCollisionReadback = false; ///< A newer bake superseded a copy already in flight.
+  bool m_bNeedsCollisionReadback = false;
   bool m_bCollisionReadbackPending = false;
+
+  void InvalidateCollision()
+  {
+    m_bMeshDataReady = false;
+    m_bNeedsCollisionReadback = m_bCollisionEnabled;
+    m_bDiscardCollisionReadback = m_bCollisionReadbackPending;
+  }
+
+  // Call only after all three fences have left the pending state. A failed lock
+  // leaves the request armed for the next frame, just like an expired copy.
+  bool FinishCollisionReadback(bool bAllReady)
+  {
+    m_bCollisionReadbackPending = false;
+    m_bNeedsCollisionReadback = m_bCollisionEnabled;
+    const bool bUseCopy = bAllReady && m_bCollisionEnabled && !m_bDiscardCollisionReadback && !m_bDirty;
+    m_bDiscardCollisionReadback = false;
+    return bUseCopy;
+  }
+
   plGALReadbackBufferHelper* m_pMeshVertexReadback = nullptr;
   plGALReadbackBufferHelper* m_pMeshIndexReadback = nullptr;
   plGALReadbackBufferHelper* m_pMeshCountReadback = nullptr;
@@ -266,7 +287,10 @@ public:
   const plTerrainData_PointBrush& ReadPointBrush(plUInt32 uiIdx) const;
   plTerrainData_PointBrush& ModifyPointBrush(plUInt32 uiIdx);
 
-  /// Allocates GPU buffer and readback helper for a new voxel volume. Returns a slot index.
+  /// Checks the voxel-only byte budget and GAL buffer sizes without allocating resources.
+  static bool ValidateVoxelResolution(plUInt32 uiResolution);
+
+  /// Returns plInvalidIndex on budget refusal or allocation failure. No partial volume is registered.
   plUInt32 CreateVoxelVolume(plUInt32 uiResolution, float fVoxelSize);
   void RemoveVoxelVolume(plUInt32 uiIndex);
   plTerrainData_Voxel& ModifyVoxelVolume(plUInt32 uiIndex);
@@ -279,7 +303,7 @@ public:
   plUInt32 GetCpuMeshVertexCount(plUInt32 uiIndex) const;
   plUInt32 GetCpuMeshPrimitiveCount(plUInt32 uiIndex) const;
 
-  /// True once the counts-only readback completed; GPU-direct rendering is then possible.
+  /// True once all bake and indirect draw dispatches have been submitted.
   bool IsGpuMeshReady(plUInt32 uiIndex) const;
 
   /// Returns the GPU vertex buffer (StructuredBuffer SRV) for the given voxel volume.
@@ -291,7 +315,7 @@ public:
   /// Returns the indirect draw arguments buffer for the given voxel volume.
   plGALBufferHandle GetGpuMeshDrawArgsBuffer(plUInt32 uiIndex) const;
 
-  /// When enabled, the next bake will also read back vertex + index data for collision mesh building.
+  /// Enable or disable collision copies for the current mesh and subsequent bakes.
   void SetNeedsCollisionReadback(plUInt32 uiIndex, bool bEnable);
 
   /// Binds the published terrain data of the rendered world for a view, or an empty table when the world has no

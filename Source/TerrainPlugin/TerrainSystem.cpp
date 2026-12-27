@@ -3,6 +3,7 @@
 #include <Core/World/World.h>
 #include <Foundation/Algorithm/HashStream.h>
 #include <Foundation/Algorithm/HashingUtils.h>
+#include <Foundation/Configuration/CVar.h>
 #include <Foundation/Configuration/Startup.h>
 #include <Foundation/Math/Float16.h>
 #include <GameEngine/Utils/ImageDataResource.h>
@@ -20,6 +21,7 @@
 #include <Shaders/Terrain/Rendering/TerrainPublishConstants.h>
 #include <TerrainPlugin/Components/TerrainBrushBaseComponent.h>
 #include <TerrainPlugin/TerrainSystem.h>
+#include <TerrainPlugin/VoxelBufferLayout.h>
 #include <Texture/Image/ImageUtils.h>
 
 // clang-format off
@@ -61,6 +63,41 @@ plDeque<plTerrainSystem*> plTerrainSystem::s_TerrainSystems;
 
 namespace
 {
+  plCVarInt cvar_VoxelBufferBudget("Terrain.VoxelBufferMiB", plVoxelBufferLayout::DefaultBudgetMiB, plCVarFlags::Default,
+    "Maximum GPU buffer payload in MiB per new voxel terrain volume. Excludes optional collision copies and staging.");
+
+  bool CheckVoxelLayout(const plVoxelBufferLayout& layout, plUInt32 uiResolution)
+  {
+    const plUInt64 uiBudgetMiB = static_cast<plUInt64>(plMath::Max(0, cvar_VoxelBufferBudget.GetValue()));
+    if (!layout.Fits(0xFFFFFFFFFFFFFFFFull))
+    {
+      plLog::Error("Voxel terrain resolution {} is unsupported or exceeds the 32-bit buffer limit. Choose 32, 64, 128 or 256.", uiResolution);
+      return false;
+    }
+    if (!layout.Fits(uiBudgetMiB * plVoxelBufferLayout::MiB))
+    {
+      const plUInt64 uiRequiredMiB = (layout.GetTotalBytes() + plVoxelBufferLayout::MiB - 1) / plVoxelBufferLayout::MiB;
+      plLog::Error("Voxel terrain resolution {} needs {} MiB of GPU buffers. Terrain.VoxelBufferMiB is {}. Use a smaller grid or raise the budget on supported hardware.",
+        uiResolution, uiRequiredMiB, uiBudgetMiB);
+      return false;
+    }
+    return true;
+  }
+
+  void ReleaseVoxelVolume(plTerrainData_Voxel& vol, plGALDevice* pDevice)
+  {
+    for (plGALBufferHandle hBuffer : {vol.m_hBakedVoxels, vol.m_hBakedVoxelDist, vol.m_hBakedVoxelDistScratch, vol.m_hGpuMeshVertices,
+           vol.m_hGpuMeshIndices, vol.m_hGpuMeshCounts, vol.m_hGpuMeshDrawArgs})
+    {
+      if (!hBuffer.IsInvalidated())
+        pDevice->DestroyBuffer(hBuffer);
+    }
+    PL_DEFAULT_DELETE(vol.m_pMeshVertexReadback);
+    PL_DEFAULT_DELETE(vol.m_pMeshIndexReadback);
+    PL_DEFAULT_DELETE(vol.m_pMeshCountReadback);
+    vol = plTerrainData_Voxel();
+  }
+
   /// Guards s_TerrainSystems. Worlds create and destroy their terrain system during the world update, which runs on
   /// the update task while the main thread renders (pipelined rendering); BeginRender walks the list on the main thread.
   plMutex s_TerrainSystemsMutex;
@@ -185,25 +222,7 @@ void plTerrainSystem::Deinitialize()
   m_Patches.Clear();
 
   for (auto& vol : m_VoxelVolumes)
-  {
-    if (!vol.m_hBakedVoxels.IsInvalidated())
-      pDevice->DestroyBuffer(vol.m_hBakedVoxels);
-    if (!vol.m_hBakedVoxelDist.IsInvalidated())
-      pDevice->DestroyBuffer(vol.m_hBakedVoxelDist);
-    if (!vol.m_hBakedVoxelDistScratch.IsInvalidated())
-      pDevice->DestroyBuffer(vol.m_hBakedVoxelDistScratch);
-    if (!vol.m_hGpuMeshVertices.IsInvalidated())
-      pDevice->DestroyBuffer(vol.m_hGpuMeshVertices);
-    if (!vol.m_hGpuMeshIndices.IsInvalidated())
-      pDevice->DestroyBuffer(vol.m_hGpuMeshIndices);
-    if (!vol.m_hGpuMeshCounts.IsInvalidated())
-      pDevice->DestroyBuffer(vol.m_hGpuMeshCounts);
-    if (!vol.m_hGpuMeshDrawArgs.IsInvalidated())
-      pDevice->DestroyBuffer(vol.m_hGpuMeshDrawArgs);
-    PL_DEFAULT_DELETE(vol.m_pMeshVertexReadback);
-    PL_DEFAULT_DELETE(vol.m_pMeshIndexReadback);
-    PL_DEFAULT_DELETE(vol.m_pMeshCountReadback);
-  }
+    ReleaseVoxelVolume(vol, pDevice);
   m_VoxelVolumes.Clear();
 
   SUPER::Deinitialize();
@@ -1105,9 +1124,9 @@ void plTerrainSystem::UpdateTerrain()
       vol.m_uiBrushOverlapHash = uiNewHash;
       UpdateVoxels(i, pRenderContext, pDevice, pCommandEncoder);
     }
-    else if (vol.m_bNeedsCollisionReadback && vol.m_bGpuMeshReady && !vol.m_bCollisionReadbackPending)
+    if (vol.m_bNeedsCollisionReadback && vol.m_bGpuMeshReady && !vol.m_bCollisionReadbackPending)
     {
-      // Mesh is already baked; issue a standalone collision readback (counts + verts + idxs) without re-baking.
+      // Reuse the current mesh for both a fresh bake and a collision-only change.
       vol.m_pMeshCountReadback->ReadbackBuffer(*pCommandEncoder, vol.m_hGpuMeshCounts);
       vol.m_pMeshVertexReadback->ReadbackBuffer(*pCommandEncoder, vol.m_hGpuMeshVertices);
       vol.m_pMeshIndexReadback->ReadbackBuffer(*pCommandEncoder, vol.m_hGpuMeshIndices);
@@ -1260,6 +1279,8 @@ plGALBufferHandle plTerrainSystem::CreateBrushBuffer(plDynamicArray<TerrainBrush
   brushDesc.m_ResourceAccess.m_bImmutable = false;
 
   plGALBufferHandle hBrushBuffer = pDevice->CreateBuffer(brushDesc);
+  if (hBrushBuffer.IsInvalidated())
+    return hBrushBuffer;
   pCommandEncoder->UpdateBuffer(hBrushBuffer, 0, plArrayPtr<const plUInt8>(reinterpret_cast<const plUInt8*>(brushes.GetData()), brushes.GetCount() * sizeof(TerrainBrushData)), plGALUpdateMode::AheadOfTime);
 
   return hBrushBuffer;
@@ -1279,6 +1300,11 @@ void plTerrainSystem::UpdateHeightfield(plUInt32 uiIndex, plRenderContext* pRend
   const plUInt32 uiNumBrushes = brushCPUData.GetCount();
 
   auto hBrushBuffer = CreateBrushBuffer(brushCPUData, pDevice, pCommandEncoder);
+  if (hBrushBuffer.IsInvalidated())
+  {
+    patch.m_bDirty = true;
+    return;
+  }
 
   // The stored grid: the patch's source plus 4 rings read from the neighbouring patches (or its own edge repeated).
   const plUInt32 S = patch.m_uiCellsPerSide + 9;
@@ -1527,120 +1553,79 @@ void plTerrainSystem::ProcessPendingHeightfieldReadbacks()
   }
 }
 
+bool plTerrainSystem::ValidateVoxelResolution(plUInt32 uiResolution)
+{
+  return CheckVoxelLayout(plVoxelBufferLayout::Compute(uiResolution), uiResolution);
+}
+
 plUInt32 plTerrainSystem::CreateVoxelVolume(plUInt32 uiResolution, float fVoxelSize)
 {
   PL_PROFILE_SCOPE("CreateVoxelVolume");
 
-  plUInt32 uiIndex = plInvalidIndex;
+  const plVoxelBufferLayout layout = plVoxelBufferLayout::Compute(uiResolution);
+  if (!CheckVoxelLayout(layout, uiResolution))
+    return plInvalidIndex;
+
+  plGALDevice* pDevice = plGALDevice::GetDefaultDevice();
+  plTerrainData_Voxel vol;
+  vol.m_uiResolution = uiResolution;
+  vol.m_uiStoredResolution = uiResolution;
+  vol.m_uiVoxelResolution = layout.m_uiGridSide;
+  vol.m_fVoxelSize = fVoxelSize;
+
+  auto CreateStructured = [&](plGALBufferHandle& out_hBuffer, plUInt32 uiStride, plUInt64 uiBytes)
+  {
+    plGALBufferCreationDescription desc;
+    desc.m_uiStructSize = uiStride;
+    desc.m_uiTotalSize = static_cast<plUInt32>(uiBytes); // all byte sizes were checked above
+    desc.m_BufferFlags = plGALBufferUsageFlags::StructuredBuffer | plGALBufferUsageFlags::ShaderResource | plGALBufferUsageFlags::UnorderedAccess;
+    desc.m_ResourceAccess.m_bImmutable = false;
+    out_hBuffer = pDevice->CreateBuffer(desc);
+    return !out_hBuffer.IsInvalidated();
+  };
+
+  if (CreateStructured(vol.m_hBakedVoxels, sizeof(plUInt32), layout.m_uiPackedBytes) &&
+      CreateStructured(vol.m_hBakedVoxelDist, sizeof(float), layout.m_uiDistanceBytes) &&
+      CreateStructured(vol.m_hBakedVoxelDistScratch, sizeof(float), layout.m_uiDistanceBytes) &&
+      CreateStructured(vol.m_hGpuMeshVertices, sizeof(VoxelGpuVertex), layout.m_uiVertexBytes) &&
+      CreateStructured(vol.m_hGpuMeshIndices, sizeof(plUInt32), layout.m_uiIndexBytes) &&
+      CreateStructured(vol.m_hGpuMeshCounts, sizeof(VoxelMeshCounts), sizeof(VoxelMeshCounts)))
+  {
+    // DX11 requires byte-addressable indirect args, separate from the structured outputs.
+    plGALBufferCreationDescription desc;
+    desc.m_uiStructSize = sizeof(plUInt32);
+    desc.m_uiTotalSize = plVoxelBufferLayout::DrawArgsBytes;
+    desc.m_BufferFlags = plGALBufferUsageFlags::ByteAddressBuffer | plGALBufferUsageFlags::UnorderedAccess | plGALBufferUsageFlags::DrawIndirect;
+    desc.m_ResourceAccess.m_bImmutable = false;
+    const plUInt32 zero[4] = {0, 1, 0, 0};
+    vol.m_hGpuMeshDrawArgs = pDevice->CreateBuffer(desc, plMakeArrayPtr(zero).ToByteArray());
+  }
+
+  if (vol.m_hGpuMeshDrawArgs.IsInvalidated())
+  {
+    ReleaseVoxelVolume(vol, pDevice);
+    plLog::Error("Could not allocate the buffers for voxel terrain resolution {}. Use a smaller grid.", uiResolution);
+    return plInvalidIndex;
+  }
+
+  // Only commit a complete set. CPU arrays are filled on the first actual collision readback.
+  vol.m_pMeshVertexReadback = PL_DEFAULT_NEW(plGALReadbackBufferHelper);
+  vol.m_pMeshIndexReadback = PL_DEFAULT_NEW(plGALReadbackBufferHelper);
+  vol.m_pMeshCountReadback = PL_DEFAULT_NEW(plGALReadbackBufferHelper);
+  vol.m_bInUse = true;
+
+  PL_LOCK(m_Mutex);
   for (plUInt32 i = 0; i < m_VoxelVolumes.GetCount(); ++i)
   {
     if (!m_VoxelVolumes[i].m_bInUse)
     {
-      uiIndex = i;
-      break;
+      m_VoxelVolumes[i] = std::move(vol);
+      return i;
     }
   }
-  if (uiIndex == plInvalidIndex)
-  {
-    uiIndex = m_VoxelVolumes.GetCount();
-    m_VoxelVolumes.ExpandAndGetRef();
-  }
 
-  plTerrainData_Voxel& vol = m_VoxelVolumes[uiIndex];
-  vol.m_uiResolution = uiResolution;
-  vol.m_uiStoredResolution = (uiResolution + 7u) & ~7u;
-  vol.m_uiVoxelResolution = (vol.m_uiStoredResolution + 2u + 7u) & ~7u; // add 1-voxel border each side, round total to multiple of 8
-  vol.m_fVoxelSize = fVoxelSize;
-  vol.m_bInUse = true;
-  vol.m_bDirty = true;
-  vol.m_bMeshDataReady = false;
-  vol.m_bGpuMeshReady = false;
-  vol.m_bNeedsCollisionReadback = false;
-  vol.m_bCollisionReadbackPending = false;
-  vol.m_uiBrushOverlapHash = 0;
-  vol.m_uiCpuMeshVertexCount = 0;
-  vol.m_uiCpuMeshPrimitiveCount = 0;
-
-  const plUInt32 uiStoredN = vol.m_uiStoredResolution;
-  const plUInt32 uiVoxelN = vol.m_uiVoxelResolution; // = uiStoredN + 8; always divisible by 8
-  const plUInt32 uiPackedCount = uiVoxelN * uiVoxelN * uiVoxelN / 8;
-
-  plGALDevice* pDevice = plGALDevice::GetDefaultDevice();
-
-  // Voxel buffer (UAV in bake CS, SRV in mesh build CS)
-  {
-    plGALBufferCreationDescription bufDesc;
-    bufDesc.m_uiStructSize = sizeof(plUInt32);
-    bufDesc.m_uiTotalSize = uiPackedCount * sizeof(plUInt32);
-    bufDesc.m_BufferFlags = plGALBufferUsageFlags::StructuredBuffer | plGALBufferUsageFlags::ShaderResource | plGALBufferUsageFlags::UnorderedAccess;
-    bufDesc.m_ResourceAccess.m_bImmutable = false;
-    vol.m_hBakedVoxels = pDevice->CreateBuffer(bufDesc);
-  }
-
-  // Per-voxel SDF buffer (UAV in bake CS, SRV in Pass1). One float per voxel, unpacked.
-  {
-    plGALBufferCreationDescription bufDesc;
-    bufDesc.m_uiStructSize = sizeof(float);
-    bufDesc.m_uiTotalSize = uiVoxelN * uiVoxelN * uiVoxelN * sizeof(float);
-    bufDesc.m_BufferFlags = plGALBufferUsageFlags::StructuredBuffer | plGALBufferUsageFlags::ShaderResource | plGALBufferUsageFlags::UnorderedAccess;
-    bufDesc.m_ResourceAccess.m_bImmutable = false;
-    vol.m_hBakedVoxelDist = pDevice->CreateBuffer(bufDesc);
-    vol.m_hBakedVoxelDistScratch = pDevice->CreateBuffer(bufDesc);
-  }
-
-  // GPU mesh output buffers (written by surface nets shaders, read back to CPU on demand).
-  // Vertices: one pre-indexed slot per cell; cells = (N+1)³ (cells 0..N cover the volume bounds
-  // [0, N*GridSpacing] flush on both sides; cells 0 and N use border voxels for corner samples).
-  // Indices: worst-case 3 axes × (N+1)² edges per layer × (N+1) layers × 6 indices per quad.
-  const plUInt32 uiCells = uiStoredN + 1u;
-  const plUInt32 uiMaxCells = uiCells * uiCells * uiCells;
-  const plUInt32 uiMaxVertices = uiMaxCells;
-  const plUInt32 uiMaxIndices = uiMaxCells * 18u;
-
-  {
-    plGALBufferCreationDescription bufDesc;
-    bufDesc.m_uiStructSize = sizeof(VoxelGpuVertex);
-    bufDesc.m_uiTotalSize = uiMaxVertices * sizeof(VoxelGpuVertex);
-    bufDesc.m_BufferFlags = plGALBufferUsageFlags::StructuredBuffer | plGALBufferUsageFlags::UnorderedAccess | plGALBufferUsageFlags::ShaderResource;
-    bufDesc.m_ResourceAccess.m_bImmutable = false;
-    vol.m_hGpuMeshVertices = pDevice->CreateBuffer(bufDesc);
-  }
-  {
-    plGALBufferCreationDescription bufDesc;
-    bufDesc.m_uiStructSize = sizeof(plUInt32);
-    bufDesc.m_uiTotalSize = uiMaxIndices * sizeof(plUInt32);
-    bufDesc.m_BufferFlags = plGALBufferUsageFlags::StructuredBuffer | plGALBufferUsageFlags::UnorderedAccess | plGALBufferUsageFlags::ShaderResource;
-    bufDesc.m_ResourceAccess.m_bImmutable = false;
-    vol.m_hGpuMeshIndices = pDevice->CreateBuffer(bufDesc);
-  }
-  {
-    plGALBufferCreationDescription bufDesc;
-    bufDesc.m_uiStructSize = sizeof(VoxelMeshCounts);
-    bufDesc.m_uiTotalSize = sizeof(VoxelMeshCounts);
-    bufDesc.m_BufferFlags = plGALBufferUsageFlags::StructuredBuffer | plGALBufferUsageFlags::UnorderedAccess | plGALBufferUsageFlags::ShaderResource;
-    bufDesc.m_ResourceAccess.m_bImmutable = false;
-    vol.m_hGpuMeshCounts = pDevice->CreateBuffer(bufDesc);
-  }
-  {
-    // Indirect draw args: 4 uints (VertexCount, InstanceCount, StartVertex, StartInstance).
-    // ByteAddressBuffer because DX11 forbids combining DrawIndirect with StructuredBuffer.
-    plGALBufferCreationDescription bufDesc;
-    bufDesc.m_uiStructSize = sizeof(plUInt32);
-    bufDesc.m_uiTotalSize = 4 * sizeof(plUInt32);
-    bufDesc.m_BufferFlags = plGALBufferUsageFlags::ByteAddressBuffer | plGALBufferUsageFlags::UnorderedAccess | plGALBufferUsageFlags::DrawIndirect;
-    bufDesc.m_ResourceAccess.m_bImmutable = false;
-    const plUInt32 zero[4] = {0, 1, 0, 0};
-    vol.m_hGpuMeshDrawArgs = pDevice->CreateBuffer(bufDesc, plMakeArrayPtr(zero).ToByteArray());
-  }
-
-  vol.m_CpuMeshVertices.SetCount(uiMaxVertices);
-  vol.m_CpuMeshIndices.SetCount(uiMaxIndices);
-
-  vol.m_pMeshVertexReadback = PL_DEFAULT_NEW(plGALReadbackBufferHelper);
-  vol.m_pMeshIndexReadback = PL_DEFAULT_NEW(plGALReadbackBufferHelper);
-  vol.m_pMeshCountReadback = PL_DEFAULT_NEW(plGALReadbackBufferHelper);
-
-  return uiIndex;
+  m_VoxelVolumes.PushBack(std::move(vol));
+  return m_VoxelVolumes.GetCount() - 1;
 }
 
 void plTerrainSystem::RemoveVoxelVolume(plUInt32 uiIndex)
@@ -1653,6 +1638,7 @@ plTerrainData_Voxel& plTerrainSystem::ModifyVoxelVolume(plUInt32 uiIndex)
 {
   auto& vol = m_VoxelVolumes[uiIndex];
   vol.m_bDirty = true;
+  vol.InvalidateCollision();
   return vol;
 }
 
@@ -1747,7 +1733,9 @@ void plTerrainSystem::SetNeedsCollisionReadback(plUInt32 uiIndex, bool bEnable)
 {
   if (uiIndex < m_VoxelVolumes.GetCount())
   {
-    m_VoxelVolumes[uiIndex].m_bNeedsCollisionReadback = bEnable;
+    auto& vol = m_VoxelVolumes[uiIndex];
+    vol.m_bCollisionEnabled = bEnable;
+    vol.InvalidateCollision();
   }
 }
 
@@ -1800,6 +1788,9 @@ void plTerrainSystem::UpdateVoxels(plUInt32 uiIndex, plRenderContext* pRenderCon
   PL_PROFILE_SCOPE("UpdateVoxels");
 
   auto& vol = m_VoxelVolumes[uiIndex];
+  vol.m_bDirty = true;
+  vol.m_bGpuMeshReady = false;
+  vol.InvalidateCollision();
 
   const plTransform invTrans = vol.m_GlobalTransform.GetInverse();
   const float fSize = (float)vol.m_uiResolution * vol.m_fVoxelSize;
@@ -1866,6 +1857,8 @@ void plTerrainSystem::UpdateVoxels(plUInt32 uiIndex, plRenderContext* pRenderCon
 
   const plUInt32 uiNumBrushes = brushCPUData.GetCount();
   auto hBrushBuffer = CreateBrushBuffer(brushCPUData, pDevice, pCommandEncoder);
+  if (hBrushBuffer.IsInvalidated())
+    return;
 
   pRenderContext->BindShader(m_hVoxelBakeShader);
 
@@ -1892,11 +1885,10 @@ void plTerrainSystem::UpdateVoxels(plUInt32 uiIndex, plRenderContext* pRenderCon
 
   const plUInt32 uiGroupsX = (uiVN / 8u + 3u) / 4u; // X covers packed width (uiVN/8); uiVN always divisible by 8
   const plUInt32 uiGroups = (uiVN + 3u) / 4u;
-  pRenderContext->Dispatch(uiGroupsX, uiGroups, uiGroups).AssertSuccess();
-
+  const plResult bake = pRenderContext->Dispatch(uiGroupsX, uiGroups, uiGroups);
   pDevice->DestroyBuffer(hBrushBuffer);
-
-  vol.m_bDirty = false;
+  if (bake.Failed())
+    return;
 
   // SDF blur pass: 3x3x3 box blur of the baked distances. Resyncs nibbles from blurred sign.
   // Rounds off thin spikes and corner-only connections; runs first so the cleanup pass below
@@ -1913,7 +1905,8 @@ void plTerrainSystem::UpdateVoxels(plUInt32 uiIndex, plRenderContext* pRenderCon
     bindGroup.BindBuffer("BakedVoxelDistOut", vol.m_hBakedVoxelDistScratch);
     bindGroup.BindBuffer("BakedVoxels", vol.m_hBakedVoxels);
 
-    pRenderContext->Dispatch(uiGroupsX, uiGroups, uiGroups).AssertSuccess();
+    if (pRenderContext->Dispatch(uiGroupsX, uiGroups, uiGroups).Failed())
+      return;
   }
 
   // Topology cleanup: drop voxels whose only neighbors are weak corner/edge attachments,
@@ -1939,7 +1932,8 @@ void plTerrainSystem::UpdateVoxels(plUInt32 uiIndex, plRenderContext* pRenderCon
       bindGroup.BindBuffer("BakedVoxelDistOut", hCleanupDst);
       bindGroup.BindBuffer("BakedVoxels", vol.m_hBakedVoxels);
 
-      pRenderContext->Dispatch(uiGroupsX, uiGroups, uiGroups).AssertSuccess();
+      if (pRenderContext->Dispatch(uiGroupsX, uiGroups, uiGroups).Failed())
+        return;
 
       plMath::Swap(hCleanupSrc, hCleanupDst);
     }
@@ -1954,7 +1948,8 @@ void plTerrainSystem::UpdateVoxels(plUInt32 uiIndex, plRenderContext* pRenderCon
   {
     pRenderContext->BindShader(m_hVoxelMeshClearShader);
     bindGroup.BindBuffer("OutCounts", vol.m_hGpuMeshCounts);
-    pRenderContext->Dispatch(1, 1, 1).AssertSuccess();
+    if (pRenderContext->Dispatch(1, 1, 1).Failed())
+      return;
   }
 
   // Surface Nets Pass 1: compute one vertex per active cell, pre-indexed at (N+1)³ slots.
@@ -1969,7 +1964,8 @@ void plTerrainSystem::UpdateVoxels(plUInt32 uiIndex, plRenderContext* pRenderCon
     bindGroup.BindBuffer("BakedVoxelDist", hFinalVoxelDist);
     bindGroup.BindBuffer("OutVertices", vol.m_hGpuMeshVertices);
     const plUInt32 uiPass1Groups = (vol.m_uiStoredResolution + 1u + 3u) / 4u;
-    pRenderContext->Dispatch(uiPass1Groups, uiPass1Groups, uiPass1Groups).AssertSuccess();
+    if (pRenderContext->Dispatch(uiPass1Groups, uiPass1Groups, uiPass1Groups).Failed())
+      return;
   }
 
   // Surface Nets Pass 2: emit quads for each sign-change edge (3 axis dispatches).
@@ -1990,7 +1986,8 @@ void plTerrainSystem::UpdateVoxels(plUInt32 uiIndex, plRenderContext* pRenderCon
       bindGroup.BindBuffer("OutVertices", vol.m_hGpuMeshVertices);
       bindGroup.BindBuffer("OutIndices", vol.m_hGpuMeshIndices);
       bindGroup.BindBuffer("OutCounts", vol.m_hGpuMeshCounts);
-      pRenderContext->Dispatch(uiPass2Groups, uiPass2Groups, uiPass2Groups).AssertSuccess();
+      if (pRenderContext->Dispatch(uiPass2Groups, uiPass2Groups, uiPass2Groups).Failed())
+        return;
     }
   }
 
@@ -2000,19 +1997,11 @@ void plTerrainSystem::UpdateVoxels(plUInt32 uiIndex, plRenderContext* pRenderCon
     pRenderContext->BindShader(m_hVoxelFillDrawArgsShader);
     bindGroup.BindBuffer("InCounts", vol.m_hGpuMeshCounts);
     bindGroup.BindBuffer("OutDrawArgs", vol.m_hGpuMeshDrawArgs);
-    pRenderContext->Dispatch(1, 1, 1).AssertSuccess();
+    if (pRenderContext->Dispatch(1, 1, 1).Failed())
+      return;
   }
 
-  // Rendering uses indirect draw with GPU-filled args, so it doesn't need any readback. Only the
-  // collision flow needs CPU-side data — and only then do we pay for the counts/vertex/index readback.
-  if (vol.m_bNeedsCollisionReadback && !vol.m_bCollisionReadbackPending)
-  {
-    vol.m_pMeshCountReadback->ReadbackBuffer(*pCommandEncoder, vol.m_hGpuMeshCounts);
-    vol.m_pMeshVertexReadback->ReadbackBuffer(*pCommandEncoder, vol.m_hGpuMeshVertices);
-    vol.m_pMeshIndexReadback->ReadbackBuffer(*pCommandEncoder, vol.m_hGpuMeshIndices);
-    vol.m_bCollisionReadbackPending = true;
-  }
-  vol.m_bMeshDataReady = false;
+  vol.m_bDirty = false;
   vol.m_bGpuMeshReady = true;
 }
 
@@ -2020,67 +2009,48 @@ void plTerrainSystem::ProcessPendingMeshReadbacks()
 {
   for (auto& vol : m_VoxelVolumes)
   {
-    if (!vol.m_bInUse)
+    if (!vol.m_bInUse || !vol.m_bCollisionReadbackPending)
       continue;
 
-    // Collision path: only when explicitly requested. Counts, vertex and index readbacks are kicked
-    // together; finalize when all three have landed.
-    if (vol.m_bCollisionReadbackPending)
-    {
-      const plEnum<plGALAsyncResult> countResult = vol.m_pMeshCountReadback->GetReadbackResult(plTime::MakeZero());
-      const plEnum<plGALAsyncResult> vertResult = vol.m_pMeshVertexReadback->GetReadbackResult(plTime::MakeZero());
-      const plEnum<plGALAsyncResult> idxResult = vol.m_pMeshIndexReadback->GetReadbackResult(plTime::MakeZero());
+    const auto counts = vol.m_pMeshCountReadback->GetReadbackResult(plTime::MakeZero());
+    const auto vertices = vol.m_pMeshVertexReadback->GetReadbackResult(plTime::MakeZero());
+    const auto indices = vol.m_pMeshIndexReadback->GetReadbackResult(plTime::MakeZero());
+    if (counts == plGALAsyncResult::Pending || vertices == plGALAsyncResult::Pending || indices == plGALAsyncResult::Pending)
+      continue;
 
-      if (countResult == plGALAsyncResult::Expired || vertResult == plGALAsyncResult::Expired || idxResult == plGALAsyncResult::Expired)
-      {
-        vol.m_bCollisionReadbackPending = false;
-        vol.m_bNeedsCollisionReadback = false;
-      }
-      else if (countResult == plGALAsyncResult::Ready && vertResult == plGALAsyncResult::Ready && idxResult == plGALAsyncResult::Ready)
-      {
-        PL_PROFILE_SCOPE("VoxelCollisionReadback");
+    const bool bAllReady = counts == plGALAsyncResult::Ready && vertices == plGALAsyncResult::Ready && indices == plGALAsyncResult::Ready;
+    if (!vol.FinishCollisionReadback(bAllReady))
+      continue;
 
-        // Pull primitive count first — index copy size depends on it.
-        {
-          plArrayPtr<const plUInt8> rawMemory;
-          auto lock = vol.m_pMeshCountReadback->LockBuffer(rawMemory);
-          if (lock)
-          {
-            const VoxelMeshCounts* pCounts = reinterpret_cast<const VoxelMeshCounts*>(rawMemory.GetPtr());
-            const plUInt32 uiCells = vol.m_uiStoredResolution + 1u;
-            vol.m_uiCpuMeshVertexCount = uiCells * uiCells * uiCells;
-            vol.m_uiCpuMeshPrimitiveCount = pCounts->PrimitiveCount;
-          }
-        }
+    PL_PROFILE_SCOPE("VoxelCollisionReadback");
+    plArrayPtr<const plUInt8> countBytes, vertexBytes, indexBytes;
+    auto countLock = vol.m_pMeshCountReadback->LockBuffer(countBytes);
+    if (!countLock || countBytes.GetCount() < sizeof(VoxelMeshCounts))
+      continue;
 
-        // Copy vertex data.
-        {
-          plArrayPtr<const plUInt8> rawMemory;
-          auto lock = vol.m_pMeshVertexReadback->LockBuffer(rawMemory);
-          if (lock)
-          {
-            vol.m_CpuMeshVertices.SetCount(vol.m_uiCpuMeshVertexCount);
-            plMemoryUtils::Copy(vol.m_CpuMeshVertices.GetData(), reinterpret_cast<const VoxelGpuVertex*>(rawMemory.GetPtr()), vol.m_uiCpuMeshVertexCount);
-          }
-        }
+    const plUInt32 uiTriangles = reinterpret_cast<const VoxelMeshCounts*>(countBytes.GetPtr())->PrimitiveCount;
+    auto vertexLock = vol.m_pMeshVertexReadback->LockBuffer(vertexBytes);
+    auto indexLock = vol.m_pMeshIndexReadback->LockBuffer(indexBytes);
+    const auto layout = plVoxelBufferLayout::Compute(vol.m_uiResolution);
+    if (!vertexLock || !indexLock || !layout.FitsReadback(vertexBytes.GetCount(), indexBytes.GetCount(), uiTriangles))
+      continue;
 
-        // Copy index data.
-        {
-          plArrayPtr<const plUInt8> rawMemory;
-          auto lock = vol.m_pMeshIndexReadback->LockBuffer(rawMemory);
-          if (lock)
-          {
-            const plUInt32 uiIndexCount = vol.m_uiCpuMeshPrimitiveCount * 3;
-            vol.m_CpuMeshIndices.SetCountUninitialized(uiIndexCount);
-            plMemoryUtils::Copy(vol.m_CpuMeshIndices.GetData(), reinterpret_cast<const plUInt32*>(rawMemory.GetPtr()), uiIndexCount);
-          }
-        }
+    const plUInt32 uiVertices = uiTriangles == 0 ? 0 : static_cast<plUInt32>(layout.m_uiVertexBytes / sizeof(VoxelGpuVertex));
+    const plUInt32 uiIndices = uiTriangles * 3;
+    const auto* pIndices = reinterpret_cast<const plUInt32*>(indexBytes.GetPtr());
+    plUInt32 i = 0;
+    while (i < uiIndices && pIndices[i] < uiVertices)
+      ++i;
+    if (i != uiIndices)
+      continue;
 
-        vol.m_bCollisionReadbackPending = false;
-        vol.m_bNeedsCollisionReadback = false;
-        vol.m_bMeshDataReady = true;
-      }
-    }
+    // Commit only a complete, current generation. An empty mesh removes the old body.
+    vol.m_CpuMeshVertices = plMakeArrayPtr(reinterpret_cast<const VoxelGpuVertex*>(vertexBytes.GetPtr()), uiVertices);
+    vol.m_CpuMeshIndices = plMakeArrayPtr(pIndices, uiIndices);
+    vol.m_uiCpuMeshVertexCount = uiVertices;
+    vol.m_uiCpuMeshPrimitiveCount = uiTriangles;
+    vol.m_bNeedsCollisionReadback = false;
+    vol.m_bMeshDataReady = true;
   }
 }
 
@@ -2098,53 +2068,7 @@ void plTerrainSystem::FrameCleanup()
   {
     if (idx >= m_VoxelVolumes.GetCount())
       continue;
-    auto& vol = m_VoxelVolumes[idx];
-    plGALDevice* pDevice = plGALDevice::GetDefaultDevice();
-    if (!vol.m_hBakedVoxels.IsInvalidated())
-    {
-      pDevice->DestroyBuffer(vol.m_hBakedVoxels);
-      vol.m_hBakedVoxels.Invalidate();
-    }
-    if (!vol.m_hBakedVoxelDist.IsInvalidated())
-    {
-      pDevice->DestroyBuffer(vol.m_hBakedVoxelDist);
-      vol.m_hBakedVoxelDist.Invalidate();
-    }
-    if (!vol.m_hBakedVoxelDistScratch.IsInvalidated())
-    {
-      pDevice->DestroyBuffer(vol.m_hBakedVoxelDistScratch);
-      vol.m_hBakedVoxelDistScratch.Invalidate();
-    }
-    if (!vol.m_hGpuMeshVertices.IsInvalidated())
-    {
-      pDevice->DestroyBuffer(vol.m_hGpuMeshVertices);
-      vol.m_hGpuMeshVertices.Invalidate();
-    }
-    if (!vol.m_hGpuMeshIndices.IsInvalidated())
-    {
-      pDevice->DestroyBuffer(vol.m_hGpuMeshIndices);
-      vol.m_hGpuMeshIndices.Invalidate();
-    }
-    if (!vol.m_hGpuMeshCounts.IsInvalidated())
-    {
-      pDevice->DestroyBuffer(vol.m_hGpuMeshCounts);
-      vol.m_hGpuMeshCounts.Invalidate();
-    }
-    if (!vol.m_hGpuMeshDrawArgs.IsInvalidated())
-    {
-      pDevice->DestroyBuffer(vol.m_hGpuMeshDrawArgs);
-      vol.m_hGpuMeshDrawArgs.Invalidate();
-    }
-    PL_DEFAULT_DELETE(vol.m_pMeshVertexReadback);
-    PL_DEFAULT_DELETE(vol.m_pMeshIndexReadback);
-    PL_DEFAULT_DELETE(vol.m_pMeshCountReadback);
-    vol.m_CpuMeshVertices.Clear();
-    vol.m_CpuMeshIndices.Clear();
-    vol.m_bInUse = false;
-    vol.m_bMeshDataReady = false;
-    vol.m_bGpuMeshReady = false;
-    vol.m_bCollisionReadbackPending = false;
-    vol.m_bNeedsCollisionReadback = false;
+    ReleaseVoxelVolume(m_VoxelVolumes[idx], plGALDevice::GetDefaultDevice());
   }
   m_QueuedVoxelVolumesToDelete.Clear();
 }
