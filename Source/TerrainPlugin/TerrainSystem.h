@@ -8,6 +8,7 @@
 #include <RendererFoundation/Device/Device.h>
 #include <RendererFoundation/Resources/ReadbackHelper.h>
 #include <TerrainPlugin/Editing/TerrainTileData.h>
+#include <TerrainPlugin/HeightfieldLifecycle.h>
 #include <TerrainPlugin/TerrainPluginDLL.h>
 
 // Dual C++/HLSL headers — included here for TerrainBrushData and VoxelGpuVertex/VoxelMeshCounts
@@ -114,6 +115,37 @@ struct plTerrainData_Heightfield
   bool m_bColliderDataReady = false;
   /// Set to true after the component consumes readback data; cleared when terrain is re-baked.
   bool m_bColliderUpToDate = false;
+  bool m_bDiscardReadback = false;
+
+  void InvalidateCollider()
+  {
+    m_bColliderUpToDate = false;
+    m_bColliderDataReady = false;
+    m_bDiscardReadback = m_bReadbackPending;
+  }
+
+  void SetColliderEnabled(bool bEnable)
+  {
+    if (bEnable != m_bNeedsColliderReadback)
+    {
+      m_bNeedsColliderReadback = bEnable;
+      InvalidateCollider();
+    }
+  }
+
+  bool NeedsColliderCopy() const
+  {
+    return !m_bDirty && m_bNeedsColliderReadback && !m_bReadbackPending && !m_bColliderDataReady && !m_bColliderUpToDate;
+  }
+
+  bool FinishColliderCopy(bool bReady)
+  {
+    m_bReadbackPending = false;
+    const bool bUseCopy = bReady && !m_bDiscardReadback && NeedsColliderCopy();
+    m_bDiscardReadback = false;
+    return bUseCopy;
+  }
+
   /// Baked heights for physics (uiJoltN*uiJoltN, where uiJoltN = ceil4(CellsPerSide+1)) copied from GPU after readback.
   plDynamicArray<float> m_CpuBakedHeights;
   /// Dominant material indices for physics (same uiJoltN*uiJoltN grid) from the last readback.
@@ -219,7 +251,9 @@ public:
   plTerrainSystem(plWorld* pWorld);
   ~plTerrainSystem();
 
+  /// Returns plInvalidIndex when the device cannot create the complete patch.
   plUInt32 CreateHeightfield(plUInt32 uiCellsPerSide);
+  /// Immediately invalidates the caller's slot. Resources retire at the next render cleanup.
   void RemoveHeightfield(plUInt32& uiPatchIndex);
   plTerrainData_Heightfield& ModifyHeightfield(plUInt32 uiIdx);
 
@@ -347,7 +381,7 @@ private:
   void PublishLayers(plGALCommandEncoder* pCommandEncoder);
   void DestroyPublishedResources();
 
-  void InternalRemoveHeightfield(plUInt32& uiPatchIndex);
+  void InternalRemoveHeightfield(plUInt32 uiPatchIndex);
 
   /// Reads the source of a patch without an override from its images.
   void ReadSourceFromImages(plTerrainData_Heightfield& ref_patch);
@@ -373,7 +407,7 @@ private:
 
   plMutex m_Mutex;
   plDeque<plTerrainData_PointBrush> m_PointBrushes;
-  plHybridArray<plUInt32, 16> m_QueuedHeightfieldsToDelete;
+  plHeightfieldRetirements m_QueuedHeightfieldsToDelete;
 
   plDynamicArray<plTerrainData_Heightfield> m_Patches;
   plShaderResourceHandle m_hTerrainBakeStep1Shader;

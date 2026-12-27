@@ -56,29 +56,41 @@ PL_END_DYNAMIC_REFLECTED_TYPE;
 plTerrainHeightfieldComponent::plTerrainHeightfieldComponent() = default;
 plTerrainHeightfieldComponent::~plTerrainHeightfieldComponent() = default;
 
+bool plTerrainHeightfieldComponent::ReplaceHeightfield(plEnum<plTerrainResolution> resolution)
+{
+  auto* pSystem = GetWorld()->GetOrCreateModule<plTerrainSystem>();
+  const plUInt32 uiNewIndex = pSystem->CreateHeightfield(resolution.GetValue());
+  if (uiNewIndex == plInvalidIndex)
+    return false;
+
+  auto& data = pSystem->ModifyHeightfield(uiNewIndex);
+  data.m_uiDefaultMaterialIndex = m_uiMaterialIndex;
+  data.m_fGridSpacing = m_fSize / static_cast<float>(resolution.GetValue());
+  data.m_GlobalTransform = GetOwner()->GetGlobalTransform();
+  data.m_Tags = m_Tags;
+  data.m_hHeightImage = m_hHeightImage;
+  data.m_vImageOffset = m_vImageOffset;
+  data.m_vImageSize = m_vImageSize;
+  data.m_fHeightScale = m_fHeightScale;
+  data.m_hLayerImage = m_hLayerImage;
+  pSystem->SetHeightfieldMaterial(uiNewIndex, m_hMaterial);
+
+  if (m_uiHeightfieldIndex != plInvalidIndex)
+    pSystem->RemoveHeightfield(m_uiHeightfieldIndex);
+  m_uiHeightfieldIndex = uiNewIndex;
+  m_bEditorSource = false; // the new grid reads the authored images
+  return true;
+}
+
 void plTerrainHeightfieldComponent::SetResolution(plEnum<plTerrainResolution> eResolution)
 {
-  if (m_eResolution != eResolution)
-  {
-    if (m_uiHeightfieldIndex != plInvalidIndex)
-    {
-      if (auto* pSystem = GetWorld()->GetModule<plTerrainSystem>())
-      {
-        pSystem->RemoveHeightfield(m_uiHeightfieldIndex);
+  if (m_eResolution == eResolution && (!IsActiveAndInitialized() || m_uiHeightfieldIndex != plInvalidIndex))
+    return;
+  if (IsActiveAndInitialized() && !ReplaceHeightfield(eResolution))
+    return;
 
-        m_uiHeightfieldIndex = pSystem->CreateHeightfield((plUInt32)eResolution.GetValue());
-        m_bEditorSource = false; // a new patch bakes from its images
-        pSystem->ModifyHeightfield(m_uiHeightfieldIndex).m_uiDefaultMaterialIndex = m_uiMaterialIndex;
-
-        auto& data = pSystem->ModifyHeightfield(m_uiHeightfieldIndex);
-        data.m_fGridSpacing = m_fSize / static_cast<float>(eResolution.GetValue());
-        data.m_GlobalTransform = GetOwner()->GetGlobalTransform();
-      }
-    }
-
-    m_eResolution = eResolution;
-    TriggerLocalBoundsUpdate();
-  }
+  m_eResolution = eResolution;
+  TriggerLocalBoundsUpdate();
 }
 
 void plTerrainHeightfieldComponent::SetSize(float fSize)
@@ -255,23 +267,7 @@ void plTerrainHeightfieldComponent::OnActivated()
 
   GetOwner()->EnableStaticTransformChangesNotifications();
 
-  auto* pSystem = GetWorld()->GetOrCreateModule<plTerrainSystem>();
-
-  m_uiHeightfieldIndex = pSystem->CreateHeightfield((plUInt32)m_eResolution.GetValue());
-  m_bEditorSource = false; // a new patch bakes from its images
-
-  auto& data = pSystem->ModifyHeightfield(m_uiHeightfieldIndex);
-  data.m_uiDefaultMaterialIndex = m_uiMaterialIndex;
-  data.m_fGridSpacing = m_fSize / static_cast<float>(m_eResolution.GetValue());
-  data.m_GlobalTransform = GetOwner()->GetGlobalTransform();
-  data.m_Tags = m_Tags;
-  data.m_hHeightImage = m_hHeightImage;
-  data.m_vImageOffset = m_vImageOffset;
-  data.m_vImageSize = m_vImageSize;
-  data.m_fHeightScale = m_fHeightScale;
-  data.m_hLayerImage = m_hLayerImage;
-  pSystem->SetHeightfieldMaterial(m_uiHeightfieldIndex, m_hMaterial);
-
+  ReplaceHeightfield(m_eResolution);
   TriggerLocalBoundsUpdate();
 }
 
@@ -281,6 +277,7 @@ void plTerrainHeightfieldComponent::OnDeactivated()
   {
     pSystem->RemoveHeightfield(m_uiHeightfieldIndex);
   }
+  m_uiHeightfieldIndex = plInvalidIndex;
 
   if (auto* pRDM = GetWorld()->GetModule<plRenderDataManager>())
   {
@@ -348,7 +345,26 @@ void plTerrainHeightfieldComponent::OnMsgTransformChanged(plMsgTransformChanged&
 
 void plTerrainHeightfieldComponent::SetEnableCollider(bool bEnable)
 {
+  if (m_bEnableCollider == bEnable)
+    return;
   m_bEnableCollider = bEnable;
+  if (m_uiHeightfieldIndex != plInvalidIndex)
+  {
+    if (auto* pSystem = GetWorld()->GetModule<plTerrainSystem>())
+      pSystem->SetNeedsColliderReadback(m_uiHeightfieldIndex, bEnable && GetWorld()->GetWorldSimulationEnabled());
+  }
+  if (!bEnable)
+    DestroyColliderObject();
+}
+
+void plTerrainHeightfieldComponent::InvalidateSurfaceMapping()
+{
+  // UpdateCollider requests a fresh copy on the next simulation update.
+  if (m_uiHeightfieldIndex != plInvalidIndex)
+  {
+    if (auto* pSystem = GetWorld()->GetModule<plTerrainSystem>())
+      pSystem->SetNeedsColliderReadback(m_uiHeightfieldIndex, false);
+  }
 }
 
 void plTerrainHeightfieldComponent::DestroyColliderObject()
@@ -422,6 +438,7 @@ void plTerrainHeightfieldComponent::Surfaces_SetValue(plUInt32 uiIndex, plString
     m_Surfaces[uiIndex] = plResourceManager::LoadResource<plSurfaceResource>(sValue);
   else
     m_Surfaces[uiIndex].Invalidate();
+  InvalidateSurfaceMapping();
 }
 
 void plTerrainHeightfieldComponent::Surfaces_Insert(plUInt32 uiIndex, plString sValue)
@@ -430,11 +447,13 @@ void plTerrainHeightfieldComponent::Surfaces_Insert(plUInt32 uiIndex, plString s
   if (!sValue.IsEmpty())
     hSurface = plResourceManager::LoadResource<plSurfaceResource>(sValue);
   m_Surfaces.InsertAt(uiIndex, hSurface);
+  InvalidateSurfaceMapping();
 }
 
 void plTerrainHeightfieldComponent::Surfaces_Remove(plUInt32 uiIndex)
 {
   m_Surfaces.RemoveAtAndCopy(uiIndex);
+  InvalidateSurfaceMapping();
 }
 
 void plTerrainHeightfieldComponent::UpdateCollider()
@@ -461,84 +480,81 @@ void plTerrainHeightfieldComponent::UpdateCollider()
 
   auto* pPhysics = GetWorld()->GetModule<plPhysicsWorldModuleInterface>();
   if (pPhysics == nullptr)
+    return; // retain the complete pair until the physics module is available
+
+  const auto bakedHeights = pSystem->GetCpuBakedHeights(m_uiHeightfieldIndex);
+  const auto dominantIndices = pSystem->GetCpuBakedMaterialIndices(m_uiHeightfieldIndex);
+  const plHeightfieldCollisionGrid grid(pSystem->GetCellsPerSide(m_uiHeightfieldIndex));
+  const plUInt32 N = grid.m_uiSide;
+  if (bakedHeights.GetCount() != N * N || dominantIndices.GetCount() != N * N)
   {
+    pSystem->SetNeedsColliderReadback(m_uiHeightfieldIndex, false);
+    return;
+  }
+
+  const plVec3 scale = GetOwner()->GetGlobalScaling();
+  if (!scale.IsValid() || scale.x == 0 || scale.y == 0 || scale.z == 0)
+  {
+    DestroyColliderObject();
+    return;
+  }
+
+  const float fGridSpacing = m_fSize / static_cast<float>(grid.m_uiCells);
+  const float fHalf = static_cast<float>(N - 1) * fGridSpacing * 0.5f;
+  const bool bMirrorX = scale.x < 0;
+  const bool bMirrorY = scale.y < 0;
+  plPhysicsWorldModuleInterface::HeightfieldColliderData data;
+  data.m_vHalfExtents = plVec2(fHalf * plMath::Abs(scale.x), fHalf * plMath::Abs(scale.y));
+  data.m_uiResolution = N;
+  data.m_Heights.SetCountUninitialized(N * N);
+  bool bHasGround = false;
+  for (plUInt32 row = 0; row < N; ++row)
+  {
+    for (plUInt32 col = 0; col < N; ++col)
+    {
+      const plUInt32 src = grid.SourceIndex(col, row, bMirrorX, bMirrorY);
+      const bool bHole = grid.IsHole(src, dominantIndices[src]);
+      data.m_Heights[row * N + col] = bHole ? std::numeric_limits<float>::max() : bakedHeights[src] * scale.z;
+      bHasGround |= !bHole;
+    }
+  }
+
+  if (!bHasGround)
+  {
+    DestroyColliderObject();
     pSystem->ClearColliderDataReady(m_uiHeightfieldIndex);
     return;
   }
 
-  const plArrayPtr<const float> bakedHeights = pSystem->GetCpuBakedHeights(m_uiHeightfieldIndex);
-  const plArrayPtr<const plUInt8> dominantIndices = pSystem->GetCpuBakedMaterialIndices(m_uiHeightfieldIndex);
-  const plUInt32 C = pSystem->GetCellsPerSide(m_uiHeightfieldIndex);
-  // Jolt requires vertex count multiple of 4; pad render vertex count (C+1) up to next multiple.
-  const plUInt32 N = ((C + 1) + 3u) & ~3u;
-  const float fGridSpacing = m_fSize / static_cast<float>(C);
-  // Physical extent: N-1 quads at fGridSpacing each (may be slightly larger than visual patch).
-  const float fJoltHalfExtent = static_cast<float>(N - 1) * fGridSpacing * 0.5f;
-
-  // Sentinel index 0xFF marks "discard" vertices written by Carve brushes. The corresponding Jolt sample
-  // becomes cNoCollisionValue (FLT_MAX) so any quad touching it has no collision (cave / hole entrances).
-  const bool bHasDominantIndices = dominantIndices.GetCount() == bakedHeights.GetCount();
-  const float fJoltNoCollision = std::numeric_limits<float>::max();
-
-  plPhysicsWorldModuleInterface::HeightfieldColliderData data;
-  data.m_vHalfExtents = plVec2(fJoltHalfExtent, fJoltHalfExtent);
-  data.m_uiResolution = N;
-
-  data.m_Heights.SetCountUninitialized(N * N);
-  for (plUInt32 i = 0; i < N * N; ++i)
-  {
-    if (bHasDominantIndices && dominantIndices[i] == 0xFFu)
-      data.m_Heights[i] = fJoltNoCollision;
-    else
-      data.m_Heights[i] = bakedHeights[i];
-  }
-
-  // Fill per-quad material indices from the dominant material index of the top-left vertex of each quad.
   if (!m_Surfaces.IsEmpty())
   {
-    if (!dominantIndices.IsEmpty())
+    data.m_MaterialIndices.SetCountUninitialized((N - 1) * (N - 1));
+    for (plUInt32 row = 0; row < N - 1; ++row)
     {
-      const plUInt32 uiNumQuads = (N - 1) * (N - 1);
-      data.m_MaterialIndices.SetCountUninitialized(uiNumQuads);
-      for (plUInt32 row = 0; row < N - 1; ++row)
+      for (plUInt32 col = 0; col < N - 1; ++col)
       {
-        // Jolt flips height rows (srcRow = N-1-row) so material indices must mirror the same flip.
-        const plUInt32 srcRow = N - 1 - row;
-        for (plUInt32 col = 0; col < N - 1; ++col)
-        {
-          const plUInt8 matIdx = dominantIndices[srcRow * N + col];
-          data.m_MaterialIndices[row * (N - 1) + col] = (matIdx < m_Surfaces.GetCount()) ? matIdx : 0;
-        }
+        // Jolt reverses height rows. Use the corresponding vertex of each quad.
+        const plUInt32 src = grid.SourceIndex(col, N - 1 - row, bMirrorX, bMirrorY);
+        const plUInt8 idx = dominantIndices[src];
+        data.m_MaterialIndices[row * (N - 1) + col] = idx < m_Surfaces.GetCount() ? idx : 0;
       }
-
-      data.m_Surfaces = m_Surfaces;
     }
-  }
-
-  if (m_hColliderObject.IsInvalidated())
-  {
-    plGameObjectDesc objDesc;
-    objDesc.m_hParent = GetOwner()->GetHandle();
-    objDesc.m_sName.Assign("TerrainCollider");
-    objDesc.m_LocalPosition.x = fJoltHalfExtent;
-    objDesc.m_LocalPosition.y = fJoltHalfExtent;
-    objDesc.m_LocalPosition.z = 0.0f;
-    plGameObject* pNewObject = nullptr;
-    m_hColliderObject = GetWorld()->CreateObject(objDesc, pNewObject);
+    data.m_Surfaces = m_Surfaces;
   }
 
   plGameObject* pColliderObject = nullptr;
-  if (GetWorld()->TryGetObject(m_hColliderObject, pColliderObject))
+  if (!GetWorld()->TryGetObject(m_hColliderObject, pColliderObject))
   {
-    plVec3 newLocalPos;
-    newLocalPos.x = fJoltHalfExtent;
-    newLocalPos.y = fJoltHalfExtent;
-    newLocalPos.z = 0.0f;
-    pColliderObject->SetLocalPosition(newLocalPos);
-
-    pPhysics->CreateHeightfieldCollider(pColliderObject, {}, data);
+    plGameObjectDesc desc;
+    desc.m_hParent = GetOwner()->GetHandle();
+    desc.m_sName.Assign("TerrainCollider");
+    m_hColliderObject = GetWorld()->CreateObject(desc, pColliderObject);
   }
 
+  // The parent scales the offset. The shape already contains the scaled extents.
+  pColliderObject->SetLocalPosition(plVec3(fHalf, fHalf, 0.0f));
+  pColliderObject->SetGlobalScaling(plVec3(1.0f));
+  pPhysics->CreateHeightfieldCollider(pColliderObject, {}, data);
   pSystem->ClearColliderDataReady(m_uiHeightfieldIndex);
 }
 
