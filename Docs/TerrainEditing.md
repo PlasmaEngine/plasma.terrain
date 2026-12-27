@@ -1,6 +1,6 @@
 # Sculpting and painting terrain
 
-The **Terrain** mode edits heightfields (Terrain Heightfield components) directly in the scene views: sculpt the ground, paint the terrain material's layers, cut holes, and import or export heightmaps. Every stroke is one undo step; nothing is written to disk until the scene is saved.
+The **Terrain** mode edits heightfields (Terrain Heightfield components) directly in the scene views: sculpt the ground, paint the terrain material's layers, cut holes, and import or export heightmaps. Every stroke is one undo step. The first edit can create tile assets. Later strokes remain in memory until you save.
 
 ## Starting the mode
 
@@ -31,6 +31,10 @@ A heightfield's heights come from its Height Image (an image data asset) times H
 - `<Scene>_Terrain/<Object>_<id>_Layers.dds`: the three layer slots per vertex, created on the first paint.
 
 The files it used before are left as they are. When the scene (or the layer that owns the tile) is saved, the edited tiles are written and their image data assets transformed. Until then the views show the edits from memory.
+
+Save stages all changed sources for that document before replacing any of them. If replacement or transformation fails, the editor attempts to restore the previous files. A recovery error identifies the retained backup. Keep the document open, correct the file or asset problem and save again. Do not discard unsaved changes on close.
+
+The dependent-save hook in ToolsFoundation lets Save and Save All report tile failures and keep the document modified. A transform failure can occur after the scene file has been written. Older SDKs report problems in the log after the scene is saved. On those builds, make another edit before retrying a normal save.
 
 Tiles that meet edge to edge with the same size, resolution and orientation share their edge vertices: brushes change both copies the same way, and the runtime reads the neighbouring tile for the normals at the edge, so there is no seam.
 
